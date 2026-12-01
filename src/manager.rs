@@ -1,8 +1,9 @@
-//! 统一微服管理器：Sidecar 单一状态源与生命周期协调器。
+//! 统一网络服务管理器：Sidecar 单一状态源与生命周期协调器。
 //! @author kongweiguang
 //!
-//! 同时管理 HTTP、TFTP、Echo 三个独立微服的草稿配置、运行句柄、展示地址、活动日志与
-//! 优雅回收。UI 面板与 MCP 工具共享同一实例，关闭面板不会中断任何已启动的服务。
+//! 同时管理 HTTP 直链、TFTP、Webhook 抓包、内网测速四项独立服务的草稿配置、运行句柄、
+//! 展示地址、活动日志/请求仓库与优雅回收。UI 面板与 MCP 工具共享同一实例，关闭面板不会
+//! 中断任何已启动的服务。
 
 use std::{
     net::SocketAddr,
@@ -16,8 +17,10 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    config::{DEFAULT_TFTP_PORT_TEXT, SHUTDOWN_DRAIN_TIMEOUT},
-    echo_service::{EchoConfig, EchoProtocol, EchoStatsSnapshot, RunningEcho},
+    config::{
+        DEFAULT_TFTP_PORT_TEXT, DEFAULT_WEBHOOK_STATUS_CODE, MAX_WEBHOOK_REQUESTS,
+        SHUTDOWN_DRAIN_TIMEOUT,
+    },
     error::{AppError, AppResult, ErrorKind},
     http_service::{HttpConfig, HttpStatsSnapshot, RunningHttp},
     l10n::{Key, Locale, format_bytes},
@@ -28,15 +31,21 @@ use crate::{
         list_addresses, parse_port_str, validate_bind_ip,
     },
     sandbox::display_root_path,
+    speedtest_service::{RunningSpeedtest, SpeedtestConfig, SpeedtestStatsSnapshot},
     tftp_service::{RunningTftp, TftpConfig, TftpStatsSnapshot},
+    webhook_service::{
+        CapturedWebhookRequest, RunningWebhook, WebhookConfig, WebhookStatsSnapshot, WebhookStore,
+        parse_webhook_status_code, validate_webhook_status_code,
+    },
 };
 
-/// 微服类型标识。
+/// 支持的四类本地网络服务标识。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceKind {
     Http,
     Tftp,
-    Echo,
+    Webhook,
+    Speedtest,
 }
 
 impl ServiceKind {
@@ -45,7 +54,8 @@ impl ServiceKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "http" => Ok(Self::Http),
             "tftp" => Ok(Self::Tftp),
-            "echo" => Ok(Self::Echo),
+            "webhook" => Ok(Self::Webhook),
+            "speedtest" => Ok(Self::Speedtest),
             _ => Err(AppError::new(ErrorKind::Input, Key::ErrorServiceInvalid)),
         }
     }
@@ -54,7 +64,8 @@ impl ServiceKind {
         match self {
             Self::Http => "http",
             Self::Tftp => "tftp",
-            Self::Echo => "echo",
+            Self::Webhook => "webhook",
+            Self::Speedtest => "speedtest",
         }
     }
 }
@@ -77,13 +88,19 @@ pub struct TftpStartInput {
     pub allow_write: Option<bool>,
 }
 
-/// Echo 启动参数。
+/// Webhook 启动参数。
 #[derive(Clone, Debug)]
-pub struct EchoStartInput {
-    pub protocol: Option<EchoProtocol>,
+pub struct WebhookStartInput {
     pub bind_ip: Option<String>,
     pub port: Option<u16>,
-    pub echo_back: Option<bool>,
+    pub status_code: Option<u16>,
+}
+
+/// 内网测速启动参数。
+#[derive(Clone, Debug)]
+pub struct SpeedtestStartInput {
+    pub bind_ip: Option<String>,
+    pub port: Option<u16>,
 }
 
 /// 可持久化到宿主视图状态的非敏感草稿配置。
@@ -97,10 +114,11 @@ pub struct DraftSnapshot {
     pub tftp_bind_ip: String,
     pub tftp_port: String,
     pub tftp_allow_write: bool,
-    pub echo_protocol: String,
-    pub echo_bind_ip: String,
-    pub echo_port: String,
-    pub echo_back: bool,
+    pub webhook_bind_ip: String,
+    pub webhook_port: String,
+    pub webhook_status_code: String,
+    pub speedtest_bind_ip: String,
+    pub speedtest_port: String,
 }
 
 /// 面向 UI 与 MCP 的全量只读快照。
@@ -110,7 +128,8 @@ pub struct ManagerSnapshot {
     pub drafts: DraftSnapshot,
     pub http: HttpSnapshot,
     pub tftp: TftpSnapshot,
-    pub echo: EchoSnapshot,
+    pub webhook: WebhookSnapshot,
+    pub speedtest: SpeedtestSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -141,15 +160,26 @@ pub struct TftpSnapshot {
 }
 
 #[derive(Clone, Debug)]
-pub struct EchoSnapshot {
+pub struct WebhookSnapshot {
     pub running: bool,
     pub bound: Option<SocketAddr>,
-    pub protocol: EchoProtocol,
-    pub echo_back: bool,
-    pub endpoint_items: Vec<EndpointItem>,
+    pub status_code: u16,
+    pub url_items: Vec<HttpUrlItem>,
     pub active_ip: String,
-    pub active_endpoint: String,
-    pub stats: EchoStatsSnapshot,
+    pub active_url: String,
+    pub stats: WebhookStatsSnapshot,
+    pub requests: Vec<CapturedWebhookRequest>,
+    pub selected: Option<CapturedWebhookRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeedtestSnapshot {
+    pub running: bool,
+    pub bound: Option<SocketAddr>,
+    pub url_items: Vec<HttpUrlItem>,
+    pub active_ip: String,
+    pub active_url: String,
+    pub stats: SpeedtestStatsSnapshot,
     pub logs: Vec<LogItem>,
 }
 
@@ -158,7 +188,8 @@ struct InnerState {
     drafts: DraftSnapshot,
     http: Option<HttpSlot>,
     tftp: Option<TftpSlot>,
-    echo: Option<EchoSlot>,
+    webhook: Option<WebhookSlot>,
+    speedtest: Option<SpeedtestSlot>,
 }
 
 struct HttpSlot {
@@ -174,26 +205,34 @@ struct TftpSlot {
     active_ip: String,
 }
 
-struct EchoSlot {
-    running: RunningEcho,
-    endpoint_items: Vec<EndpointItem>,
+struct WebhookSlot {
+    running: RunningWebhook,
+    url_items: Vec<HttpUrlItem>,
     active_ip: String,
 }
 
-/// 管理三个微服的协调器；各服务生命周期操作使用独立异步互斥门，避免互相阻塞。
+struct SpeedtestSlot {
+    running: RunningSpeedtest,
+    url_items: Vec<HttpUrlItem>,
+    active_ip: String,
+}
+
+/// 管理四项服务的协调器；各服务生命周期操作使用独立异步互斥门，互不阻塞。
 pub struct ServiceManager {
     state: Mutex<InnerState>,
     http_logs: Arc<Mutex<ActivityLog>>,
     tftp_logs: Arc<Mutex<ActivityLog>>,
-    echo_logs: Arc<Mutex<ActivityLog>>,
+    webhook_store: Arc<Mutex<WebhookStore>>,
+    speedtest_logs: Arc<Mutex<ActivityLog>>,
     http_op: tokio::sync::Mutex<()>,
     tftp_op: tokio::sync::Mutex<()>,
-    echo_op: tokio::sync::Mutex<()>,
+    webhook_op: tokio::sync::Mutex<()>,
+    speedtest_op: tokio::sync::Mutex<()>,
     change_tx: watch::Sender<u64>,
 }
 
 impl ServiceManager {
-    /// 初始化管理器并采样一次本机网卡列表，作为默认监听地址与下拉候选项。
+    /// 初始化管理器并采样一次本机网卡列表，HTTP 默认开启目录浏览以避免无 index.html 时 403。
     pub fn new() -> Arc<Self> {
         let addresses = list_addresses();
         let default_ip = default_bind_ip(&addresses);
@@ -205,26 +244,30 @@ impl ServiceManager {
                     http_root_dir: String::new(),
                     http_bind_ip: default_ip.clone(),
                     http_port: "0".to_owned(),
-                    http_directory_listing: false,
+                    http_directory_listing: true,
                     tftp_root_dir: String::new(),
                     tftp_bind_ip: default_ip.clone(),
                     tftp_port: DEFAULT_TFTP_PORT_TEXT.to_owned(),
                     tftp_allow_write: false,
-                    echo_protocol: "tcp".to_owned(),
-                    echo_bind_ip: default_ip,
-                    echo_port: "0".to_owned(),
-                    echo_back: true,
+                    webhook_bind_ip: default_ip.clone(),
+                    webhook_port: "0".to_owned(),
+                    webhook_status_code: DEFAULT_WEBHOOK_STATUS_CODE.to_string(),
+                    speedtest_bind_ip: default_ip,
+                    speedtest_port: "0".to_owned(),
                 },
                 http: None,
                 tftp: None,
-                echo: None,
+                webhook: None,
+                speedtest: None,
             }),
             http_logs: Arc::new(Mutex::new(ActivityLog::default())),
             tftp_logs: Arc::new(Mutex::new(ActivityLog::default())),
-            echo_logs: Arc::new(Mutex::new(ActivityLog::default())),
+            webhook_store: Arc::new(Mutex::new(WebhookStore::default())),
+            speedtest_logs: Arc::new(Mutex::new(ActivityLog::default())),
             http_op: tokio::sync::Mutex::new(()),
             tftp_op: tokio::sync::Mutex::new(()),
-            echo_op: tokio::sync::Mutex::new(()),
+            webhook_op: tokio::sync::Mutex::new(()),
+            speedtest_op: tokio::sync::Mutex::new(()),
             change_tx,
         })
     }
@@ -257,8 +300,15 @@ impl ServiceManager {
         if inner.tftp.is_none() && is_stale_draft_bind_ip(&inner.drafts.tftp_bind_ip, &addresses) {
             inner.drafts.tftp_bind_ip = fallback.clone();
         }
-        if inner.echo.is_none() && is_stale_draft_bind_ip(&inner.drafts.echo_bind_ip, &addresses) {
-            inner.drafts.echo_bind_ip = fallback;
+        if inner.webhook.is_none()
+            && is_stale_draft_bind_ip(&inner.drafts.webhook_bind_ip, &addresses)
+        {
+            inner.drafts.webhook_bind_ip = fallback.clone();
+        }
+        if inner.speedtest.is_none()
+            && is_stale_draft_bind_ip(&inner.drafts.speedtest_bind_ip, &addresses)
+        {
+            inner.drafts.speedtest_bind_ip = fallback;
         }
         inner.addresses = addresses;
     }
@@ -305,29 +355,38 @@ impl ServiceManager {
                 inner.drafts.tftp_allow_write = v;
             }
         }
-        if inner.echo.is_none() {
-            if let Some(v) = saved.get("echo_protocol").and_then(Value::as_str)
-                && let Ok(proto) = EchoProtocol::parse(v)
-            {
-                inner.drafts.echo_protocol = proto.as_str().to_owned();
-            }
-            if let Some(v) = saved.get("echo_bind_ip").and_then(Value::as_str)
+        if inner.webhook.is_none() {
+            if let Some(v) = saved.get("webhook_bind_ip").and_then(Value::as_str)
                 && validate_bind_ip(v, &addresses).is_ok()
             {
-                inner.drafts.echo_bind_ip = v.trim().to_owned();
+                inner.drafts.webhook_bind_ip = v.trim().to_owned();
             }
-            if let Some(v) = saved.get("echo_port").and_then(Value::as_str)
+            if let Some(v) = saved.get("webhook_port").and_then(Value::as_str)
                 && parse_port_str(v).is_ok()
             {
-                inner.drafts.echo_port = v.trim().to_owned();
+                inner.drafts.webhook_port = v.trim().to_owned();
             }
-            if let Some(v) = saved.get("echo_back").and_then(Value::as_bool) {
-                inner.drafts.echo_back = v;
+            if let Some(v) = saved.get("webhook_status_code").and_then(Value::as_str)
+                && let Ok(code) = parse_webhook_status_code(v)
+            {
+                inner.drafts.webhook_status_code = code.to_string();
+            }
+        }
+        if inner.speedtest.is_none() {
+            if let Some(v) = saved.get("speedtest_bind_ip").and_then(Value::as_str)
+                && validate_bind_ip(v, &addresses).is_ok()
+            {
+                inner.drafts.speedtest_bind_ip = v.trim().to_owned();
+            }
+            if let Some(v) = saved.get("speedtest_port").and_then(Value::as_str)
+                && parse_port_str(v).is_ok()
+            {
+                inner.drafts.speedtest_port = v.trim().to_owned();
             }
         }
     }
 
-    /// 启动只读静态 HTTP 服务。
+    /// 启动只读直链 HTTP 服务。
     pub async fn start_http(&self, input: HttpStartInput) -> AppResult<HttpSnapshot> {
         let _guard = self
             .http_op
@@ -523,92 +582,86 @@ impl ServiceManager {
         Ok(true)
     }
 
-    /// 启动 TCP/UDP Echo & Sink 服务。
-    pub async fn start_echo(&self, input: EchoStartInput) -> AppResult<EchoSnapshot> {
+    /// 启动本地 Webhook 抓包服务。
+    pub async fn start_webhook(&self, input: WebhookStartInput) -> AppResult<WebhookSnapshot> {
         let _guard = self
-            .echo_op
+            .webhook_op
             .try_lock()
             .map_err(|_| AppError::new(ErrorKind::Busy, Key::ErrorBusy))?;
 
         let addresses = list_addresses();
-        let (protocol, bind_ip_str, port, echo_back) = {
+        let (bind_ip_str, port, status_code) = {
             let mut inner = self
                 .state
                 .lock()
                 .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
             inner.addresses = addresses.clone();
-            if inner.echo.is_some() {
+            if inner.webhook.is_some() {
                 return Err(AppError::new(ErrorKind::Busy, Key::ErrorAlreadyRunning));
             }
-            let protocol = match input.protocol {
-                Some(p) => p,
-                None => EchoProtocol::parse(&inner.drafts.echo_protocol)?,
-            };
             let bind_str = input
                 .bind_ip
-                .unwrap_or_else(|| inner.drafts.echo_bind_ip.clone());
+                .unwrap_or_else(|| inner.drafts.webhook_bind_ip.clone());
             let port = match input.port {
                 Some(p) => p,
-                None => parse_port_str(&inner.drafts.echo_port)?,
+                None => parse_port_str(&inner.drafts.webhook_port)?,
             };
-            let echo_back = input.echo_back.unwrap_or(inner.drafts.echo_back);
-            inner.drafts.echo_protocol = protocol.as_str().to_owned();
-            inner.drafts.echo_bind_ip = bind_str.trim().to_owned();
-            inner.drafts.echo_port = port.to_string();
-            inner.drafts.echo_back = echo_back;
-            (protocol, bind_str, port, echo_back)
+            let status_code = match input.status_code {
+                Some(code) => validate_webhook_status_code(code)?,
+                None => parse_webhook_status_code(&inner.drafts.webhook_status_code)?,
+            };
+            inner.drafts.webhook_bind_ip = bind_str.trim().to_owned();
+            inner.drafts.webhook_port = port.to_string();
+            inner.drafts.webhook_status_code = status_code.to_string();
+            (bind_str, port, status_code)
         };
 
         let bind_ip = validate_bind_ip(&bind_ip_str, &addresses)?;
-        let running = RunningEcho::start(
-            EchoConfig {
-                protocol,
+        let running = RunningWebhook::start(
+            WebhookConfig {
                 bind_ip,
                 port,
-                echo_back,
+                status_code,
             },
-            Arc::clone(&self.echo_logs),
+            Arc::clone(&self.webhook_store),
             self.change_tx.clone(),
         )
         .await?;
 
-        let endpoint_items = build_endpoint_items(running.bound, &addresses);
-        let active_ip = endpoint_items
-            .first()
-            .map(|i| i.ip.clone())
-            .unwrap_or_default();
+        let url_items = build_http_url_items(running.bound, &addresses);
+        let active_ip = url_items.first().map(|i| i.ip.clone()).unwrap_or_default();
 
         {
             let mut inner = self
                 .state
                 .lock()
                 .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
-            inner.echo = Some(EchoSlot {
+            inner.webhook = Some(WebhookSlot {
                 running,
-                endpoint_items,
+                url_items,
                 active_ip,
             });
         }
         self.notify_change();
-        Ok(self.snapshot()?.echo)
+        Ok(self.snapshot()?.webhook)
     }
 
-    /// 停止 Echo 服务。
-    pub async fn stop_echo(&self) -> AppResult<bool> {
+    /// 停止 Webhook 抓包服务。
+    pub async fn stop_webhook(&self) -> AppResult<bool> {
         let _guard = self
-            .echo_op
+            .webhook_op
             .try_lock()
             .map_err(|_| AppError::new(ErrorKind::Busy, Key::ErrorBusy))?;
-        self.stop_echo_locked(SHUTDOWN_DRAIN_TIMEOUT).await
+        self.stop_webhook_locked(SHUTDOWN_DRAIN_TIMEOUT).await
     }
 
-    async fn stop_echo_locked(&self, timeout: Duration) -> AppResult<bool> {
+    async fn stop_webhook_locked(&self, timeout: Duration) -> AppResult<bool> {
         let taken = {
             let mut inner = self
                 .state
                 .lock()
                 .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
-            inner.echo.take()
+            inner.webhook.take()
         };
         let Some(slot) = taken else {
             return Ok(false);
@@ -621,7 +674,93 @@ impl ServiceManager {
         Ok(true)
     }
 
-    /// 进程退出回收入口：在共享有界截止时间内并发停止全部运行中的服务。
+    /// 启动流式内网测速服务。
+    pub async fn start_speedtest(
+        &self,
+        input: SpeedtestStartInput,
+    ) -> AppResult<SpeedtestSnapshot> {
+        let _guard = self
+            .speedtest_op
+            .try_lock()
+            .map_err(|_| AppError::new(ErrorKind::Busy, Key::ErrorBusy))?;
+
+        let addresses = list_addresses();
+        let (bind_ip_str, port) = {
+            let mut inner = self
+                .state
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+            inner.addresses = addresses.clone();
+            if inner.speedtest.is_some() {
+                return Err(AppError::new(ErrorKind::Busy, Key::ErrorAlreadyRunning));
+            }
+            let bind_str = input
+                .bind_ip
+                .unwrap_or_else(|| inner.drafts.speedtest_bind_ip.clone());
+            let port = match input.port {
+                Some(p) => p,
+                None => parse_port_str(&inner.drafts.speedtest_port)?,
+            };
+            inner.drafts.speedtest_bind_ip = bind_str.trim().to_owned();
+            inner.drafts.speedtest_port = port.to_string();
+            (bind_str, port)
+        };
+
+        let bind_ip = validate_bind_ip(&bind_ip_str, &addresses)?;
+        let running = RunningSpeedtest::start(
+            SpeedtestConfig { bind_ip, port },
+            Arc::clone(&self.speedtest_logs),
+            self.change_tx.clone(),
+        )
+        .await?;
+
+        let url_items = build_http_url_items(running.bound, &addresses);
+        let active_ip = url_items.first().map(|i| i.ip.clone()).unwrap_or_default();
+
+        {
+            let mut inner = self
+                .state
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+            inner.speedtest = Some(SpeedtestSlot {
+                running,
+                url_items,
+                active_ip,
+            });
+        }
+        self.notify_change();
+        Ok(self.snapshot()?.speedtest)
+    }
+
+    /// 停止内网测速服务。
+    pub async fn stop_speedtest(&self) -> AppResult<bool> {
+        let _guard = self
+            .speedtest_op
+            .try_lock()
+            .map_err(|_| AppError::new(ErrorKind::Busy, Key::ErrorBusy))?;
+        self.stop_speedtest_locked(SHUTDOWN_DRAIN_TIMEOUT).await
+    }
+
+    async fn stop_speedtest_locked(&self, timeout: Duration) -> AppResult<bool> {
+        let taken = {
+            let mut inner = self
+                .state
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+            inner.speedtest.take()
+        };
+        let Some(slot) = taken else {
+            return Ok(false);
+        };
+        let clean = slot.running.stop(timeout).await;
+        self.notify_change();
+        if !clean {
+            return Err(AppError::new(ErrorKind::StopTimeout, Key::ErrorStopTimeout));
+        }
+        Ok(true)
+    }
+
+    /// 进程退出回收入口：在共享 3 秒有界截止时间内并发停止全部运行中的服务。
     pub async fn shutdown_all(&self) -> bool {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         let stop_http = async {
@@ -634,13 +773,18 @@ impl ServiceManager {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             self.stop_tftp_locked(rem).await.is_ok()
         };
-        let stop_echo = async {
-            let _guard = self.echo_op.lock().await;
+        let stop_webhook = async {
+            let _guard = self.webhook_op.lock().await;
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            self.stop_echo_locked(rem).await.is_ok()
+            self.stop_webhook_locked(rem).await.is_ok()
         };
-        let (h, t, e) = tokio::join!(stop_http, stop_tftp, stop_echo);
-        h && t && e
+        let stop_speedtest = async {
+            let _guard = self.speedtest_op.lock().await;
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.stop_speedtest_locked(rem).await.is_ok()
+        };
+        let (h, t, w, s) = tokio::join!(stop_http, stop_tftp, stop_webhook, stop_speedtest);
+        h && t && w && s
     }
 
     /// 切换运行中服务的当前展示 IP（仅更新二维码与示例命令，不重启监听）。
@@ -676,13 +820,25 @@ impl ServiceManager {
                     .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
                 slot.active_ip = found.ip.clone();
             }
-            ServiceKind::Echo => {
+            ServiceKind::Webhook => {
                 let slot = inner
-                    .echo
+                    .webhook
                     .as_mut()
                     .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
                 let found = slot
-                    .endpoint_items
+                    .url_items
+                    .iter()
+                    .find(|item| item.ip == ip)
+                    .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
+                slot.active_ip = found.ip.clone();
+            }
+            ServiceKind::Speedtest => {
+                let slot = inner
+                    .speedtest
+                    .as_mut()
+                    .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
+                let found = slot
+                    .url_items
                     .iter()
                     .find(|item| item.ip == ip)
                     .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
@@ -731,44 +887,122 @@ impl ServiceManager {
                     .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
                 Ok((item.ip.clone(), item.endpoint.clone()))
             }
-            ServiceKind::Echo => {
+            ServiceKind::Webhook => {
                 let slot = inner
-                    .echo
+                    .webhook
                     .as_ref()
                     .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
                 let target_ip = requested_ip.unwrap_or(&slot.active_ip);
                 let item = slot
-                    .endpoint_items
+                    .url_items
                     .iter()
                     .find(|i| i.ip == target_ip)
-                    .or_else(|| slot.endpoint_items.first())
+                    .or_else(|| slot.url_items.first())
                     .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
-                Ok((item.ip.clone(), item.endpoint.clone()))
+                Ok((item.ip.clone(), item.url.clone()))
+            }
+            ServiceKind::Speedtest => {
+                let slot = inner
+                    .speedtest
+                    .as_ref()
+                    .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
+                let target_ip = requested_ip.unwrap_or(&slot.active_ip);
+                let item = slot
+                    .url_items
+                    .iter()
+                    .find(|i| i.ip == target_ip)
+                    .or_else(|| slot.url_items.first())
+                    .ok_or_else(|| AppError::new(ErrorKind::NotRunning, Key::ErrorNotRunning))?;
+                Ok((item.ip.clone(), item.url.clone()))
             }
         }
     }
 
     /// 查找指定服务的单条日志可复制文本。
     pub fn copyable_log(&self, kind: ServiceKind, id: &str) -> Option<String> {
-        let log_arc = match kind {
-            ServiceKind::Http => &self.http_logs,
-            ServiceKind::Tftp => &self.tftp_logs,
-            ServiceKind::Echo => &self.echo_logs,
-        };
-        log_arc.lock().ok().and_then(|log| log.find_copy_text(id))
+        match kind {
+            ServiceKind::Http => self
+                .http_logs
+                .lock()
+                .ok()
+                .and_then(|log| log.find_copy_text(id)),
+            ServiceKind::Tftp => self
+                .tftp_logs
+                .lock()
+                .ok()
+                .and_then(|log| log.find_copy_text(id)),
+            ServiceKind::Webhook => self
+                .webhook_store
+                .lock()
+                .ok()
+                .and_then(|store| store.find(id).map(|req| req.copy_summary())),
+            ServiceKind::Speedtest => self
+                .speedtest_logs
+                .lock()
+                .ok()
+                .and_then(|log| log.find_copy_text(id)),
+        }
     }
 
-    /// 清空指定服务的活动日志队列。
+    /// 清空指定服务的活动日志（Webhook 会同步清空抓包列表与当前选中详情）。
     pub fn clear_logs(&self, kind: ServiceKind) {
-        let log_arc = match kind {
-            ServiceKind::Http => &self.http_logs,
-            ServiceKind::Tftp => &self.tftp_logs,
-            ServiceKind::Echo => &self.echo_logs,
-        };
-        if let Ok(mut log) = log_arc.lock() {
-            log.clear();
+        match kind {
+            ServiceKind::Http => {
+                if let Ok(mut log) = self.http_logs.lock() {
+                    log.clear();
+                }
+            }
+            ServiceKind::Tftp => {
+                if let Ok(mut log) = self.tftp_logs.lock() {
+                    log.clear();
+                }
+            }
+            ServiceKind::Webhook => {
+                if let Ok(mut store) = self.webhook_store.lock() {
+                    store.clear();
+                }
+            }
+            ServiceKind::Speedtest => {
+                if let Ok(mut log) = self.speedtest_logs.lock() {
+                    log.clear();
+                }
+            }
         }
         self.notify_change();
+    }
+
+    /// 选中一条已捕获的 Webhook 请求，在面板详情卡片中展示 Headers 与 Body。
+    pub fn select_webhook_request(&self, id: &str) -> AppResult<()> {
+        let mut store = self
+            .webhook_store
+            .lock()
+            .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+        if store.select(id) {
+            Ok(())
+        } else {
+            Err(AppError::new(ErrorKind::Input, Key::ErrorInternal))
+        }
+    }
+
+    /// 获取当前选中 Webhook 请求的 Body 预览文本，用于一键复制。
+    pub fn selected_webhook_body(&self) -> AppResult<String> {
+        let store = self
+            .webhook_store
+            .lock()
+            .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+        let req = store
+            .selected()
+            .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorInternal))?;
+        Ok(req.body_preview)
+    }
+
+    /// 导出最近捕获的 Webhook 请求列表（供 MCP `list_webhook_requests` 调用）。
+    pub fn list_webhook_requests(&self, limit: usize) -> AppResult<Vec<CapturedWebhookRequest>> {
+        let store = self
+            .webhook_store
+            .lock()
+            .map_err(|_| AppError::new(ErrorKind::Internal, Key::ErrorInternal))?;
+        Ok(store.snapshot(limit.clamp(1, MAX_WEBHOOK_REQUESTS)))
     }
 
     /// 读取全量只读快照，供视图渲染和 MCP 查询共用。
@@ -788,8 +1022,13 @@ impl ServiceManager {
             .lock()
             .map(|l| l.snapshot())
             .unwrap_or_default();
-        let echo_logs = self
-            .echo_logs
+        let (webhook_requests, webhook_selected) = self
+            .webhook_store
+            .lock()
+            .map(|s| (s.snapshot(MAX_WEBHOOK_REQUESTS), s.selected()))
+            .unwrap_or_default();
+        let speedtest_logs = self
+            .speedtest_logs
             .lock()
             .map(|l| l.snapshot())
             .unwrap_or_default();
@@ -862,37 +1101,66 @@ impl ServiceManager {
             },
         };
 
-        let echo = match &inner.echo {
+        let webhook = match &inner.webhook {
             Some(slot) => {
-                let active_endpoint = slot
-                    .endpoint_items
+                let active_url = slot
+                    .url_items
                     .iter()
                     .find(|i| i.ip == slot.active_ip)
-                    .map(|i| i.endpoint.clone())
+                    .map(|i| i.url.clone())
                     .unwrap_or_default();
-                EchoSnapshot {
+                WebhookSnapshot {
                     running: true,
                     bound: Some(slot.running.bound),
-                    protocol: slot.running.protocol,
-                    echo_back: slot.running.echo_back,
-                    endpoint_items: slot.endpoint_items.clone(),
+                    status_code: slot.running.status_code,
+                    url_items: slot.url_items.clone(),
                     active_ip: slot.active_ip.clone(),
-                    active_endpoint,
+                    active_url,
                     stats: slot.running.stats(),
-                    logs: echo_logs,
+                    requests: webhook_requests,
+                    selected: webhook_selected,
                 }
             }
-            None => EchoSnapshot {
+            None => WebhookSnapshot {
                 running: false,
                 bound: None,
-                protocol: EchoProtocol::parse(&inner.drafts.echo_protocol)
-                    .unwrap_or(EchoProtocol::Tcp),
-                echo_back: inner.drafts.echo_back,
-                endpoint_items: Vec::new(),
+                status_code: parse_webhook_status_code(&inner.drafts.webhook_status_code)
+                    .unwrap_or(DEFAULT_WEBHOOK_STATUS_CODE),
+                url_items: Vec::new(),
                 active_ip: String::new(),
-                active_endpoint: String::new(),
-                stats: EchoStatsSnapshot::default(),
-                logs: echo_logs,
+                active_url: String::new(),
+                stats: WebhookStatsSnapshot::default(),
+                requests: webhook_requests,
+                selected: webhook_selected,
+            },
+        };
+
+        let speedtest = match &inner.speedtest {
+            Some(slot) => {
+                let active_url = slot
+                    .url_items
+                    .iter()
+                    .find(|i| i.ip == slot.active_ip)
+                    .map(|i| i.url.clone())
+                    .unwrap_or_default();
+                SpeedtestSnapshot {
+                    running: true,
+                    bound: Some(slot.running.bound),
+                    url_items: slot.url_items.clone(),
+                    active_ip: slot.active_ip.clone(),
+                    active_url,
+                    stats: slot.running.stats(),
+                    logs: speedtest_logs,
+                }
+            }
+            None => SpeedtestSnapshot {
+                running: false,
+                bound: None,
+                url_items: Vec::new(),
+                active_ip: String::new(),
+                active_url: String::new(),
+                stats: SpeedtestStatsSnapshot::default(),
+                logs: speedtest_logs,
             },
         };
 
@@ -901,7 +1169,8 @@ impl ServiceManager {
             drafts: inner.drafts.clone(),
             http,
             tftp,
-            echo,
+            webhook,
+            speedtest,
         })
     }
 }
@@ -923,6 +1192,7 @@ fn is_stale_draft_bind_ip(raw: &str, addresses: &[ListenAddress]) -> bool {
 
 /// 将快照投影为完整视图数据（用于 `view.open`）。
 pub fn project_full_view_data(snap: &ManagerSnapshot) -> Value {
+    let locale = Locale::detect();
     let mut data = project_live_patch(snap);
     if let Some(obj) = data.as_object_mut() {
         obj.insert("bind_ip_options".into(), json!(snap.bind_ip_options));
@@ -940,16 +1210,29 @@ pub fn project_full_view_data(snap: &ManagerSnapshot) -> Value {
             "tftp_allow_write".into(),
             json!(snap.drafts.tftp_allow_write),
         );
-        obj.insert("echo_protocol".into(), json!(snap.drafts.echo_protocol));
-        obj.insert("echo_bind_ip".into(), json!(snap.drafts.echo_bind_ip));
-        obj.insert("echo_port".into(), json!(snap.drafts.echo_port));
-        obj.insert("echo_back".into(), json!(snap.drafts.echo_back));
+        obj.insert("webhook_bind_ip".into(), json!(snap.drafts.webhook_bind_ip));
+        obj.insert("webhook_port".into(), json!(snap.drafts.webhook_port));
+        obj.insert(
+            "webhook_status_code".into(),
+            json!(snap.drafts.webhook_status_code),
+        );
+        obj.insert(
+            "speedtest_bind_ip".into(),
+            json!(snap.drafts.speedtest_bind_ip),
+        );
+        obj.insert("speedtest_port".into(), json!(snap.drafts.speedtest_port));
         obj.insert("http_copied_ip".into(), json!(""));
         obj.insert("http_copied_log".into(), json!(""));
         obj.insert("tftp_copied_ip".into(), json!(""));
         obj.insert("tftp_copied_log".into(), json!(""));
-        obj.insert("echo_copied_ip".into(), json!(""));
-        obj.insert("echo_copied_log".into(), json!(""));
+        obj.insert("webhook_copied_ip".into(), json!(""));
+        obj.insert("webhook_copied_req".into(), json!(""));
+        obj.insert(
+            "webhook_copy_body_label".into(),
+            json!(locale.text(Key::WebhookCopyBody)),
+        );
+        obj.insert("speedtest_copied_ip".into(), json!(""));
+        obj.insert("speedtest_copied_log".into(), json!(""));
         obj.insert("error".into(), Value::Null);
         obj.insert("show_error".into(), Value::Bool(false));
     }
@@ -961,13 +1244,14 @@ pub fn project_live_patch(snap: &ManagerSnapshot) -> Value {
     let locale = Locale::detect();
     let running_count = usize::from(snap.http.running)
         + usize::from(snap.tftp.running)
-        + usize::from(snap.echo.running);
+        + usize::from(snap.webhook.running)
+        + usize::from(snap.speedtest.running);
     let summary_badge = locale
         .text(Key::SummaryRunningCount)
         .replace("{n}", &running_count.to_string());
 
     let http_curl_cmd = if snap.http.running && !snap.http.active_url.is_empty() {
-        format!("curl -fsSLO {}<file>", snap.http.active_url)
+        format!("curl -fLO {}<file>", snap.http.active_url)
     } else {
         String::new()
     };
@@ -999,75 +1283,173 @@ pub fn project_live_patch(snap: &ManagerSnapshot) -> Value {
         .text(Key::LogCountCaption)
         .replace("{n}", &snap.tftp.logs.len().to_string());
 
-    let echo_mode_badge = match (snap.echo.protocol, snap.echo.echo_back) {
-        (EchoProtocol::Tcp, true) => locale.text(Key::EchoModeTcpEcho),
-        (EchoProtocol::Tcp, false) => locale.text(Key::EchoModeTcpSink),
-        (EchoProtocol::Udp, true) => locale.text(Key::EchoModeUdpEcho),
-        (EchoProtocol::Udp, false) => locale.text(Key::EchoModeUdpSink),
-    };
-    let echo_cmd = if snap.echo.running && !snap.echo.active_ip.is_empty() {
-        let port = snap.echo.bound.map(|b| b.port()).unwrap_or(0);
-        match snap.echo.protocol {
-            EchoProtocol::Tcp => format!("nc {} {port}", snap.echo.active_ip),
-            EchoProtocol::Udp => format!("nc -u {} {port}", snap.echo.active_ip),
-        }
+    let webhook_base = snap.webhook.active_url.trim_end_matches('/');
+    let webhook_test_cmd = if snap.webhook.running && !webhook_base.is_empty() {
+        format!(
+            "curl -X POST {webhook_base}/hook -H \"Content-Type: application/json\" -d '{{\"hello\":\"kerminal\"}}'"
+        )
     } else {
         String::new()
     };
-    let echo_stats = locale
-        .text(Key::EchoStats)
-        .replace("{packets}", &snap.echo.stats.packets.to_string())
-        .replace("{rx}", &format_bytes(snap.echo.stats.bytes_rx))
-        .replace("{tx}", &format_bytes(snap.echo.stats.bytes_tx));
-    let echo_log_caption = locale
+    let webhook_status_badge = format!("HTTP {}", snap.webhook.status_code);
+    let webhook_stats = locale
+        .text(Key::WebhookStats)
+        .replace("{req}", &snap.webhook.stats.requests.to_string())
+        .replace("{bytes}", &format_bytes(snap.webhook.stats.bytes_rx));
+    let webhook_request_items: Vec<LogItem> = snap
+        .webhook
+        .requests
+        .iter()
+        .map(CapturedWebhookRequest::to_list_item)
+        .collect();
+    let webhook_log_caption = locale
         .text(Key::LogCountCaption)
-        .replace("{n}", &snap.echo.logs.len().to_string());
+        .replace("{n}", &webhook_request_items.len().to_string());
 
-    json!({
-        "any_running": running_count > 0,
-        "none_running": running_count == 0,
-        "summary_badge": summary_badge,
+    let (
+        webhook_has_selected,
+        webhook_selected_id,
+        webhook_detail_target,
+        webhook_detail_meta,
+        webhook_detail_headers,
+        webhook_detail_body,
+    ) = match &snap.webhook.selected {
+        Some(req) => {
+            let body = if req.body_preview.is_empty() {
+                locale.text(Key::WebhookEmptyBody).to_owned()
+            } else {
+                req.body_preview.clone()
+            };
+            (
+                true,
+                req.id.clone(),
+                format!("{} {}", req.method, req.path_and_query),
+                format!(
+                    "{} · {} · {}",
+                    req.peer_ip,
+                    req.time,
+                    format_bytes(req.body_size)
+                ),
+                req.headers_text.clone(),
+                body,
+            )
+        }
+        None => (
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
 
-        "http_running": snap.http.running,
-        "http_stopped": !snap.http.running,
-        "http_busy": false,
-        "http_shared_root": snap.http.shared_root,
-        "http_url_items": snap.http.url_items,
-        "http_active_ip": snap.http.active_ip,
-        "httpQr": snap.http.qr_matrix,
-        "http_has_qr": !snap.http.qr_matrix.is_empty(),
-        "http_curl_cmd": http_curl_cmd,
-        "http_stats": http_stats,
-        "http_logs": snap.http.logs,
-        "http_has_logs": !snap.http.logs.is_empty(),
-        "http_log_caption": http_log_caption,
+    let speedtest_base = snap.speedtest.active_url.trim_end_matches('/');
+    let speedtest_down_cmd = if snap.speedtest.running && !speedtest_base.is_empty() {
+        format!("curl -o /dev/null {speedtest_base}/down?mb=64")
+    } else {
+        String::new()
+    };
+    let speedtest_up_cmd = if snap.speedtest.running && !speedtest_base.is_empty() {
+        format!("dd if=/dev/zero bs=1M count=64 2>/dev/null | curl -sS -T - {speedtest_base}/up")
+    } else {
+        String::new()
+    };
+    let speedtest_stats = locale
+        .text(Key::SpeedtestStats)
+        .replace("{tests}", &snap.speedtest.stats.tests.to_string())
+        .replace("{bytes}", &format_bytes(snap.speedtest.stats.bytes_total));
+    let speedtest_log_caption = locale
+        .text(Key::LogCountCaption)
+        .replace("{n}", &snap.speedtest.logs.len().to_string());
 
-        "tftp_running": snap.tftp.running,
-        "tftp_stopped": !snap.tftp.running,
-        "tftp_running_ro": snap.tftp.running && !snap.tftp.allow_write,
-        "tftp_running_rw": snap.tftp.running && snap.tftp.allow_write,
-        "tftp_busy": false,
-        "tftp_shared_root": snap.tftp.shared_root,
-        "tftp_endpoint_items": snap.tftp.endpoint_items,
-        "tftp_active_ip": snap.tftp.active_ip,
-        "tftp_cmd": tftp_cmd,
-        "tftp_stats": tftp_stats,
-        "tftp_logs": snap.tftp.logs,
-        "tftp_has_logs": !snap.tftp.logs.is_empty(),
-        "tftp_log_caption": tftp_log_caption,
+    let mut map = serde_json::Map::with_capacity(64);
+    map.insert("any_running".into(), json!(running_count > 0));
+    map.insert("none_running".into(), json!(running_count == 0));
+    map.insert("summary_badge".into(), json!(summary_badge));
 
-        "echo_running": snap.echo.running,
-        "echo_stopped": !snap.echo.running,
-        "echo_busy": false,
-        "echo_mode_badge": echo_mode_badge,
-        "echo_endpoint_items": snap.echo.endpoint_items,
-        "echo_active_ip": snap.echo.active_ip,
-        "echo_cmd": echo_cmd,
-        "echo_stats": echo_stats,
-        "echo_logs": snap.echo.logs,
-        "echo_has_logs": !snap.echo.logs.is_empty(),
-        "echo_log_caption": echo_log_caption,
-    })
+    map.insert("http_running".into(), json!(snap.http.running));
+    map.insert("http_stopped".into(), json!(!snap.http.running));
+    map.insert("http_busy".into(), json!(false));
+    map.insert("http_shared_root".into(), json!(snap.http.shared_root));
+    map.insert("http_url_items".into(), json!(snap.http.url_items));
+    map.insert("http_active_ip".into(), json!(snap.http.active_ip));
+    map.insert("httpQr".into(), json!(snap.http.qr_matrix));
+    map.insert("http_has_qr".into(), json!(!snap.http.qr_matrix.is_empty()));
+    map.insert("http_curl_cmd".into(), json!(http_curl_cmd));
+    map.insert("http_stats".into(), json!(http_stats));
+    map.insert("http_logs".into(), json!(snap.http.logs));
+    map.insert("http_has_logs".into(), json!(!snap.http.logs.is_empty()));
+    map.insert("http_log_caption".into(), json!(http_log_caption));
+
+    map.insert("tftp_running".into(), json!(snap.tftp.running));
+    map.insert("tftp_stopped".into(), json!(!snap.tftp.running));
+    map.insert(
+        "tftp_running_ro".into(),
+        json!(snap.tftp.running && !snap.tftp.allow_write),
+    );
+    map.insert(
+        "tftp_running_rw".into(),
+        json!(snap.tftp.running && snap.tftp.allow_write),
+    );
+    map.insert("tftp_busy".into(), json!(false));
+    map.insert("tftp_shared_root".into(), json!(snap.tftp.shared_root));
+    map.insert(
+        "tftp_endpoint_items".into(),
+        json!(snap.tftp.endpoint_items),
+    );
+    map.insert("tftp_active_ip".into(), json!(snap.tftp.active_ip));
+    map.insert("tftp_cmd".into(), json!(tftp_cmd));
+    map.insert("tftp_stats".into(), json!(tftp_stats));
+    map.insert("tftp_logs".into(), json!(snap.tftp.logs));
+    map.insert("tftp_has_logs".into(), json!(!snap.tftp.logs.is_empty()));
+    map.insert("tftp_log_caption".into(), json!(tftp_log_caption));
+
+    map.insert("webhook_running".into(), json!(snap.webhook.running));
+    map.insert("webhook_stopped".into(), json!(!snap.webhook.running));
+    map.insert("webhook_busy".into(), json!(false));
+    map.insert("webhook_status_badge".into(), json!(webhook_status_badge));
+    map.insert("webhook_url_items".into(), json!(snap.webhook.url_items));
+    map.insert("webhook_active_ip".into(), json!(snap.webhook.active_ip));
+    map.insert("webhook_test_cmd".into(), json!(webhook_test_cmd));
+    map.insert("webhook_stats".into(), json!(webhook_stats));
+    map.insert("webhook_requests".into(), json!(webhook_request_items));
+    map.insert(
+        "webhook_has_requests".into(),
+        json!(!snap.webhook.requests.is_empty()),
+    );
+    map.insert("webhook_log_caption".into(), json!(webhook_log_caption));
+    map.insert("webhook_selected_id".into(), json!(webhook_selected_id));
+    map.insert("webhook_has_selected".into(), json!(webhook_has_selected));
+    map.insert("webhook_detail_target".into(), json!(webhook_detail_target));
+    map.insert("webhook_detail_meta".into(), json!(webhook_detail_meta));
+    map.insert(
+        "webhook_detail_headers".into(),
+        json!(webhook_detail_headers),
+    );
+    map.insert("webhook_detail_body".into(), json!(webhook_detail_body));
+
+    map.insert("speedtest_running".into(), json!(snap.speedtest.running));
+    map.insert("speedtest_stopped".into(), json!(!snap.speedtest.running));
+    map.insert("speedtest_busy".into(), json!(false));
+    map.insert(
+        "speedtest_url_items".into(),
+        json!(snap.speedtest.url_items),
+    );
+    map.insert(
+        "speedtest_active_ip".into(),
+        json!(snap.speedtest.active_ip),
+    );
+    map.insert("speedtest_down_cmd".into(), json!(speedtest_down_cmd));
+    map.insert("speedtest_up_cmd".into(), json!(speedtest_up_cmd));
+    map.insert("speedtest_stats".into(), json!(speedtest_stats));
+    map.insert("speedtest_logs".into(), json!(snap.speedtest.logs));
+    map.insert(
+        "speedtest_has_logs".into(),
+        json!(!snap.speedtest.logs.is_empty()),
+    );
+    map.insert("speedtest_log_caption".into(), json!(speedtest_log_caption));
+    Value::Object(map)
 }
 
 /// 生成供 MCP `list_services` 返回的结构化服务状态摘要。
@@ -1097,16 +1479,24 @@ pub fn project_mcp_services(snap: &ManagerSnapshot) -> Value {
                 "bytes_rx": snap.tftp.stats.bytes_rx,
             }
         },
-        "echo": {
-            "running": snap.echo.running,
-            "bound": snap.echo.bound.map(|b| b.to_string()),
-            "protocol": snap.echo.protocol.as_str(),
-            "echo_back": snap.echo.echo_back,
-            "endpoints": snap.echo.endpoint_items.iter().map(|i| &i.endpoint).collect::<Vec<_>>(),
+        "webhook": {
+            "running": snap.webhook.running,
+            "bound": snap.webhook.bound.map(|b| b.to_string()),
+            "status_code": snap.webhook.status_code,
+            "urls": snap.webhook.url_items.iter().map(|i| &i.url).collect::<Vec<_>>(),
+            "captured_count": snap.webhook.requests.len(),
             "stats": {
-                "packets": snap.echo.stats.packets,
-                "bytes_rx": snap.echo.stats.bytes_rx,
-                "bytes_tx": snap.echo.stats.bytes_tx,
+                "requests": snap.webhook.stats.requests,
+                "bytes_rx": snap.webhook.stats.bytes_rx,
+            }
+        },
+        "speedtest": {
+            "running": snap.speedtest.running,
+            "bound": snap.speedtest.bound.map(|b| b.to_string()),
+            "urls": snap.speedtest.url_items.iter().map(|i| &i.url).collect::<Vec<_>>(),
+            "stats": {
+                "tests": snap.speedtest.stats.tests,
+                "bytes_total": snap.speedtest.stats.bytes_total,
             }
         }
     })

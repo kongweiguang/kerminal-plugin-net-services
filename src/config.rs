@@ -20,7 +20,7 @@ pub const WILDCARD_IPV4: &str = "0.0.0.0";
 /// IPv4 回环监听地址文本。
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 
-/// 单个服务的最近活动日志保留上限（平铺列表单次最多渲染 64 项，取 30 兼顾可读与帧体积）。
+/// HTTP / TFTP / 测速最近活动日志保留上限（平铺列表单次最多渲染 64 项，取 30 兼顾可读与帧体积）。
 pub const MAX_LOG_ENTRIES: usize = 30;
 /// 后台向已打开面板广播状态/统计补丁的节流间隔，避免高并发流量打满 NDJSON 通道。
 pub const BROADCAST_THROTTLE: Duration = Duration::from_millis(200);
@@ -46,14 +46,25 @@ pub const MAX_TFTP_WRITE_BYTES: u64 = 64 * 1024 * 1024;
 /// TFTP 写入阶段使用的内部隐藏临时文件前缀（以 `.` 开头，沙箱读路径天然不可见）。
 pub const TFTP_TEMP_PREFIX: &str = ".kerminal-tftp-tmp-";
 
-/// Echo TCP 同时允许的并发连接上限。
-pub const MAX_ECHO_TCP_CONNS: usize = 64;
-/// Echo TCP 单连接空闲超时时间。
-pub const ECHO_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Echo 单次读/收包缓冲区大小（64 KiB 覆盖最大 UDP 报文与常规 TCP 流读）。
-pub const ECHO_BUFFER_BYTES: usize = 64 * 1024;
-/// Echo 日志预览最大字符长度，避免大报文污染 UI 或撑爆 JSON-RPC 帧。
-pub const ECHO_PREVIEW_MAX_CHARS: usize = 64;
+/// Webhook 抓包保留最近请求条数上限。
+pub const MAX_WEBHOOK_REQUESTS: usize = 20;
+/// Webhook 单次请求体内存读取上限（1 MiB），防止恶意或超大回调导致 OOM。
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+/// Webhook UTF-8 Body 预览截断上限（16 KiB），兼顾 JSON 调试完整度与视图帧预算。
+pub const MAX_WEBHOOK_BODY_PREVIEW_BYTES: usize = 16 * 1024;
+/// Webhook 默认响应状态码。
+pub const DEFAULT_WEBHOOK_STATUS_CODE: u16 = 200;
+
+/// 内网测速下行默认大小（64 MiB）与允许范围（1..=512 MiB）。
+pub const SPEEDTEST_DEFAULT_DOWN_MIB: u64 = 64;
+pub const SPEEDTEST_MIN_DOWN_MIB: u64 = 1;
+pub const SPEEDTEST_MAX_DOWN_MIB: u64 = 512;
+/// 内网测速上行单次最大字节数（512 MiB）。
+pub const SPEEDTEST_MAX_UP_BYTES: u64 = 512 * 1024 * 1024;
+/// 内网测速允许的最大并发测速流数，防止打满本机连接与网卡带宽。
+pub const MAX_SPEEDTEST_STREAMS: usize = 4;
+/// 内网测速单块零字节流大小（64 KiB）。
+pub const SPEEDTEST_CHUNK_BYTES: usize = 64 * 1024;
 
 /// 协议保留的插件私有业务错误码区间（`-32199..=-32100`）。
 pub const RPC_ERR_NOT_RUNNING: i32 = -32100;

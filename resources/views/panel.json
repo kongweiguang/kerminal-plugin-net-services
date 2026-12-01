@@ -11,7 +11,7 @@
     "http_shared_root": "",
     "http_bind_ip": "",
     "http_port": "0",
-    "http_directory_listing": false,
+    "http_directory_listing": true,
     "http_running": false,
     "http_stopped": true,
     "http_busy": false,
@@ -45,23 +45,44 @@
     "tftp_has_logs": false,
     "tftp_log_caption": "",
     "tftp_copied_log": "",
-    "echo_protocol": "tcp",
-    "echo_bind_ip": "",
-    "echo_port": "0",
-    "echo_back": true,
-    "echo_running": false,
-    "echo_stopped": true,
-    "echo_busy": false,
-    "echo_mode_badge": "",
-    "echo_endpoint_items": [],
-    "echo_active_ip": "",
-    "echo_copied_ip": "",
-    "echo_cmd": "",
-    "echo_stats": "",
-    "echo_logs": [],
-    "echo_has_logs": false,
-    "echo_log_caption": "",
-    "echo_copied_log": ""
+    "webhook_bind_ip": "",
+    "webhook_port": "0",
+    "webhook_status_code": "200",
+    "webhook_running": false,
+    "webhook_stopped": true,
+    "webhook_busy": false,
+    "webhook_status_badge": "",
+    "webhook_url_items": [],
+    "webhook_active_ip": "",
+    "webhook_copied_ip": "",
+    "webhook_test_cmd": "",
+    "webhook_stats": "",
+    "webhook_requests": [],
+    "webhook_has_requests": false,
+    "webhook_log_caption": "",
+    "webhook_selected_id": "",
+    "webhook_copied_req": "",
+    "webhook_has_selected": false,
+    "webhook_detail_target": "",
+    "webhook_detail_meta": "",
+    "webhook_detail_headers": "",
+    "webhook_detail_body": "",
+    "webhook_copy_body_label": "Copy Body",
+    "speedtest_bind_ip": "",
+    "speedtest_port": "0",
+    "speedtest_running": false,
+    "speedtest_stopped": true,
+    "speedtest_busy": false,
+    "speedtest_url_items": [],
+    "speedtest_active_ip": "",
+    "speedtest_copied_ip": "",
+    "speedtest_down_cmd": "",
+    "speedtest_up_cmd": "",
+    "speedtest_stats": "",
+    "speedtest_logs": [],
+    "speedtest_has_logs": false,
+    "speedtest_log_caption": "",
+    "speedtest_copied_log": ""
   },
   "root": {
     "type": "scroll",
@@ -112,6 +133,12 @@
                 "type": "stack",
                 "gap": "md",
                 "children": [
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.http%",
+                    "tone": "muted"
+                  },
                   {
                     "type": "row",
                     "appearance": "header",
@@ -310,6 +337,12 @@
                 "gap": "md",
                 "children": [
                   {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.tftp%",
+                    "tone": "muted"
+                  },
+                  {
                     "type": "row",
                     "appearance": "header",
                     "gap": "sm",
@@ -494,12 +527,18 @@
               }
             },
             {
-              "id": "echo",
-              "title": "%tab.echo%",
+              "id": "webhook",
+              "title": "%tab.webhook%",
               "content": {
                 "type": "stack",
                 "gap": "md",
                 "children": [
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.webhook%",
+                    "tone": "muted"
+                  },
                   {
                     "type": "row",
                     "appearance": "header",
@@ -513,39 +552,39 @@
                             "type": "badge",
                             "text": "%status.running%",
                             "tone": "success",
-                            "visible": "$echo_running"
+                            "visible": "$webhook_running"
                           },
                           {
                             "type": "badge",
                             "text": "%status.stopped%",
                             "tone": "muted",
-                            "visible": "$echo_stopped"
+                            "visible": "$webhook_stopped"
                           },
                           {
                             "type": "badge",
-                            "text": "$echo_mode_badge",
+                            "text": "$webhook_status_badge",
                             "tone": "default",
-                            "visible": "$echo_running"
+                            "visible": "$webhook_running"
                           }
                         ]
                       },
                       {
                         "type": "button",
-                        "action": "echo-start",
+                        "action": "webhook-start",
                         "label": "%action.start%",
                         "icon": "play",
                         "variant": "primary",
-                        "busy": "$echo_busy",
-                        "visible": "$echo_stopped"
+                        "busy": "$webhook_busy",
+                        "visible": "$webhook_stopped"
                       },
                       {
                         "type": "button",
-                        "action": "echo-stop",
+                        "action": "webhook-stop",
                         "label": "%action.stop%",
                         "icon": "circle-stop",
                         "variant": "secondary",
-                        "busy": "$echo_busy",
-                        "visible": "$echo_running"
+                        "busy": "$webhook_busy",
+                        "visible": "$webhook_running"
                       }
                     ]
                   },
@@ -554,40 +593,39 @@
                     "title": "",
                     "appearance": "grouped",
                     "gap": "md",
-                    "visible": "$echo_stopped",
+                    "visible": "$webhook_stopped",
                     "children": [
                       {
-                        "type": "select",
-                        "bind": "echo_protocol",
-                        "label": "%field.protocol%",
-                        "options": [
-                          {
-                            "label": "TCP",
-                            "value": "tcp"
-                          },
-                          {
-                            "label": "UDP",
-                            "value": "udp"
-                          }
-                        ]
-                      },
-                      {
                         "type": "input",
-                        "bind": "echo_bind_ip",
+                        "bind": "webhook_bind_ip",
                         "label": "%field.bind_ip%",
                         "placeholder": "%placeholder.bind_ip%",
                         "select_options": "$bind_ip_options"
                       },
                       {
                         "type": "input",
-                        "bind": "echo_port",
+                        "bind": "webhook_port",
                         "label": "%field.port%",
                         "placeholder": "%placeholder.port_auto%"
                       },
                       {
-                        "type": "switch",
-                        "bind": "echo_back",
-                        "label": "%field.echo_back%"
+                        "type": "select",
+                        "bind": "webhook_status_code",
+                        "label": "%field.webhook_status%",
+                        "options": [
+                          {
+                            "label": "200 OK",
+                            "value": "200"
+                          },
+                          {
+                            "label": "201 Created",
+                            "value": "201"
+                          },
+                          {
+                            "label": "204 No Content",
+                            "value": "204"
+                          }
+                        ]
                       }
                     ]
                   },
@@ -596,7 +634,7 @@
                     "title": "",
                     "appearance": "grouped",
                     "gap": "md",
-                    "visible": "$echo_running",
+                    "visible": "$webhook_running",
                     "children": [
                       {
                         "type": "stack",
@@ -605,44 +643,44 @@
                           {
                             "type": "text",
                             "appearance": "label",
-                            "text": "%field.endpoints%"
+                            "text": "%field.urls%"
                           },
                           {
-                            "id": "echo-endpoints",
+                            "id": "webhook-urls",
                             "type": "list",
-                            "items": "$echo_endpoint_items",
+                            "items": "$webhook_url_items",
                             "key": "ip",
-                            "title": "endpoint",
+                            "title": "url",
                             "subtitle": "group",
-                            "on_activate": "echo-select-ip",
+                            "on_activate": "webhook-select-ip",
                             "appearance": "flat-copy-list",
-                            "row_action": "echo-copy-endpoint",
-                            "selected_binding": "$echo_active_ip",
-                            "copied_binding": "$echo_copied_ip"
+                            "row_action": "webhook-copy-url",
+                            "selected_binding": "$webhook_active_ip",
+                            "copied_binding": "$webhook_copied_ip"
                           }
                         ]
                       },
                       {
                         "type": "keyvalue",
-                        "label": "%field.nc_example%",
-                        "value": "$echo_cmd",
+                        "label": "%field.webhook_test%",
+                        "value": "$webhook_test_cmd",
                         "copyable": true,
                         "monospace": true
                       },
                       {
                         "type": "text",
                         "appearance": "centered-caption",
-                        "text": "$echo_stats",
+                        "text": "$webhook_stats",
                         "tone": "muted"
                       }
                     ]
                   },
                   {
                     "type": "section",
-                    "title": "%section.recent_packets%",
+                    "title": "%section.webhook_requests%",
                     "appearance": "grouped",
                     "gap": "sm",
-                    "visible": "$echo_has_logs",
+                    "visible": "$webhook_has_requests",
                     "children": [
                       {
                         "type": "row",
@@ -652,12 +690,12 @@
                           {
                             "type": "text",
                             "appearance": "caption",
-                            "text": "$echo_log_caption",
+                            "text": "$webhook_log_caption",
                             "tone": "muted"
                           },
                           {
                             "type": "button",
-                            "action": "echo-clear-logs",
+                            "action": "webhook-clear-requests",
                             "label": "%action.clear_logs%",
                             "icon": "trash",
                             "variant": "ghost"
@@ -665,15 +703,246 @@
                         ]
                       },
                       {
-                        "id": "echo-logs",
+                        "id": "webhook-requests",
                         "type": "list",
-                        "items": "$echo_logs",
+                        "items": "$webhook_requests",
+                        "key": "id",
+                        "title": "summary",
+                        "subtitle": "group",
+                        "on_activate": "webhook-select-request",
+                        "appearance": "flat-copy-list",
+                        "row_action": "webhook-copy-request",
+                        "selected_binding": "$webhook_selected_id",
+                        "copied_binding": "$webhook_copied_req"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.webhook_detail%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$webhook_has_selected",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.webhook_target%",
+                        "value": "$webhook_detail_target",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.webhook_meta%",
+                        "value": "$webhook_detail_meta",
+                        "monospace": true
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "label",
+                        "text": "%field.webhook_headers%"
+                      },
+                      {
+                        "type": "code",
+                        "code": "$webhook_detail_headers",
+                        "language": "http"
+                      },
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.webhook_body%"
+                          },
+                          {
+                            "type": "button",
+                            "action": "webhook-copy-body",
+                            "label": "$webhook_copy_body_label",
+                            "icon": "copy",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "code",
+                        "code": "$webhook_detail_body"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "speedtest",
+              "title": "%tab.speedtest%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.speedtest%",
+                    "tone": "muted"
+                  },
+                  {
+                    "type": "row",
+                    "appearance": "header",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "badge",
+                            "text": "%status.running%",
+                            "tone": "success",
+                            "visible": "$speedtest_running"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%status.stopped%",
+                            "tone": "muted",
+                            "visible": "$speedtest_stopped"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "action": "speedtest-start",
+                        "label": "%action.start%",
+                        "icon": "play",
+                        "variant": "primary",
+                        "busy": "$speedtest_busy",
+                        "visible": "$speedtest_stopped"
+                      },
+                      {
+                        "type": "button",
+                        "action": "speedtest-stop",
+                        "label": "%action.stop%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$speedtest_busy",
+                        "visible": "$speedtest_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$speedtest_stopped",
+                    "children": [
+                      {
+                        "type": "input",
+                        "bind": "speedtest_bind_ip",
+                        "label": "%field.bind_ip%",
+                        "placeholder": "%placeholder.bind_ip%",
+                        "select_options": "$bind_ip_options"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "speedtest_port",
+                        "label": "%field.port%",
+                        "placeholder": "%placeholder.port_auto%"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$speedtest_running",
+                    "children": [
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.urls%"
+                          },
+                          {
+                            "id": "speedtest-urls",
+                            "type": "list",
+                            "items": "$speedtest_url_items",
+                            "key": "ip",
+                            "title": "url",
+                            "subtitle": "group",
+                            "on_activate": "speedtest-select-ip",
+                            "appearance": "flat-copy-list",
+                            "row_action": "speedtest-copy-url",
+                            "selected_binding": "$speedtest_active_ip",
+                            "copied_binding": "$speedtest_copied_ip"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.speedtest_down_cmd%",
+                        "value": "$speedtest_down_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.speedtest_up_cmd%",
+                        "value": "$speedtest_up_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "centered-caption",
+                        "text": "$speedtest_stats",
+                        "tone": "muted"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.speedtest_results%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$speedtest_has_logs",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "text": "$speedtest_log_caption",
+                            "tone": "muted"
+                          },
+                          {
+                            "type": "button",
+                            "action": "speedtest-clear-logs",
+                            "label": "%action.clear_logs%",
+                            "icon": "trash",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "speedtest-logs",
+                        "type": "list",
+                        "items": "$speedtest_logs",
                         "key": "id",
                         "title": "summary",
                         "subtitle": "group",
                         "appearance": "flat-copy-list",
-                        "row_action": "echo-copy-log",
-                        "copied_binding": "$echo_copied_log"
+                        "row_action": "speedtest-copy-log",
+                        "copied_binding": "$speedtest_copied_log"
                       }
                     ]
                   }

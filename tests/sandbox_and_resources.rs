@@ -1,4 +1,4 @@
-//! 路径沙箱、临时写入原子提交、二维码矩阵与清单/本地化资源一致性测试。
+//! 路径沙箱、临时写入原子提交、二维码矩阵、网卡刷新与清单/本地化/视图资源一致性测试。
 //! @author kongweiguang
 
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 use kerminal_plugin_net_services::{
-    logs::{ActivityLog, sanitize_payload_preview},
+    logs::{ActivityLog, format_binary_summary},
     manager::ServiceManager,
     net::{ListenAddress, encode_qr_matrix},
     sandbox::{
@@ -69,11 +69,9 @@ fn sandbox_rejects_symlinks_and_reparse_points() {
     let ok = resolve_existing_path(&canonical_root, &["normal.txt".to_owned()], false).unwrap();
     assert!(ok.starts_with(&canonical_root));
 
-    // 创建一个指向沙箱外目录的链接（Windows 用 NTFS Junction 无需管理员权限，Unix 用 symlink）。
     let link_inside = root_dir.path().join("escape_link");
     create_dir_link(&link_inside, outside_dir.path());
 
-    // 通过链接访问目录或内部文件都必须被禁止。
     assert!(matches!(
         resolve_existing_path(&canonical_root, &["escape_link".to_owned()], true),
         Err(ResolveError::Forbidden)
@@ -86,8 +84,6 @@ fn sandbox_rejects_symlinks_and_reparse_points() {
         ),
         Err(ResolveError::Forbidden)
     ));
-
-    // 将链接本身作为根目录同样必须拒绝。
     assert!(verify_root_dir(&link_inside).is_err());
 }
 
@@ -97,21 +93,18 @@ fn temp_write_guard_cleans_up_on_drop_and_prevents_overwrite() {
     let dir = tempdir().unwrap();
     let canonical_root = verify_root_dir(dir.path()).unwrap();
 
-    // 1. 未 commit 即丢弃：临时文件必须被自动删除。
     let leaked_temp;
     {
         let (guard, mut file) = TempWriteGuard::prepare(&canonical_root, "aborted.bin").unwrap();
         leaked_temp = guard.temp_path().to_path_buf();
         file.write_all(b"partial-data").unwrap();
         assert!(leaked_temp.exists());
-        // 隐藏临时文件前缀必须被沙箱读路径拒绝。
         let temp_name = leaked_temp.file_name().unwrap().to_str().unwrap();
         assert!(normalize_rel_path(temp_name).is_err());
     }
     assert!(!leaked_temp.exists(), "temp file must be deleted on drop");
     assert!(!canonical_root.join("aborted.bin").exists());
 
-    // 2. 正常 commit：写入落盘且临时文件消失。
     let (guard, mut file) = TempWriteGuard::prepare(&canonical_root, "committed.bin").unwrap();
     let temp_path = guard.temp_path().to_path_buf();
     file.write_all(b"final-payload").unwrap();
@@ -120,14 +113,12 @@ fn temp_write_guard_cleans_up_on_drop_and_prevents_overwrite() {
     assert!(!temp_path.exists());
     assert_eq!(fs::read(&committed_path).unwrap(), b"final-payload");
 
-    // 3. 对已存在目标再次 prepare 必须返回 AlreadyExists 且不改原文件。
     assert!(matches!(
         TempWriteGuard::prepare(&canonical_root, "committed.bin"),
         Err(WritePrepareError::AlreadyExists)
     ));
     assert_eq!(fs::read(&committed_path).unwrap(), b"final-payload");
 
-    // 4. 并发竞态模拟：prepare 后外部先创建同名目标，commit 必须拒绝覆盖并删除临时文件。
     let (race_guard, mut race_file) = TempWriteGuard::prepare(&canonical_root, "race.bin").unwrap();
     let race_temp = race_guard.temp_path().to_path_buf();
     race_file.write_all(b"loser-data").unwrap();
@@ -158,20 +149,19 @@ fn qr_matrix_matches_protocol_square_format() {
     }
 }
 
-/// 验证日志环形缓冲容量上限与二进制/文本脱敏预览逻辑。
+/// 验证日志环形缓冲容量上限与二进制摘要格式化逻辑。
 #[test]
-fn activity_log_is_bounded_and_preview_sanitizes_binary() {
+fn activity_log_is_bounded_and_binary_summary_formats_hex() {
     let mut log = ActivityLog::default();
     for idx in 0..45 {
-        log.push("TCP", format!("pkt-{idx}"), "127.0.0.1");
+        log.push("DOWN", format!("run-{idx}"), "127.0.0.1");
     }
     let items = log.snapshot();
     assert_eq!(items.len(), 30);
-    assert_eq!(items[0].summary, "pkt-44");
+    assert_eq!(items[0].summary, "run-44");
 
-    assert_eq!(sanitize_payload_preview(b"hello\r\n"), "hello\\r\\n");
-    let bin_preview = sanitize_payload_preview(&[0x00, 0x01, 0xfe, 0xff]);
-    assert!(bin_preview.starts_with("hex:00 01 fe ff"));
+    let bin_preview = format_binary_summary(&[0x00, 0x01, 0xfe, 0xff]);
+    assert!(bin_preview.contains("00 01 fe ff"));
 }
 
 /// 验证 `kerminal-plugin.json`、`resources/views/panel.json` 与中英 l10n 字典完全一致。
@@ -230,22 +220,28 @@ fn l10n_keys_cover_manifest_and_view_with_matching_locales() {
     }
 }
 
-/// 验证 `panel.json` 中全部按钮内置图标名均在已核实的 `gpui-kit-assets` 允许集合内（绝不含 `trash-2`），
-/// 且 `qrcode` 节点具备 `$http_has_qr` 可见性门控，避免空矩阵时宿主渲染红字错误。
+/// 验证 `panel.json` 的四页签结构、HTTP 默认目录浏览、`qrcode` 可见性门控与全部按钮内置图标名。
 #[test]
-fn panel_view_icons_and_qrcode_visibility_contract() {
+fn panel_view_tabs_icons_and_qrcode_visibility_contract() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let view: Value =
         serde_json::from_slice(&fs::read(root.join("resources/views/panel.json")).unwrap())
             .unwrap();
 
+    assert_eq!(view["data"]["http_directory_listing"], json!(true));
     assert_eq!(view["data"]["http_has_qr"], json!(false));
 
-    let allowed_icons = ["play", "circle-stop", "external-link", "trash"];
+    let allowed_icons = ["play", "circle-stop", "external-link", "trash", "copy"];
     let mut button_icons = Vec::new();
     let mut qr_nodes = Vec::new();
+    let mut tab_ids = Vec::new();
 
-    fn walk(node: &Value, button_icons: &mut Vec<String>, qr_nodes: &mut Vec<Value>) {
+    fn walk(
+        node: &Value,
+        button_icons: &mut Vec<String>,
+        qr_nodes: &mut Vec<Value>,
+        tab_ids: &mut Vec<String>,
+    ) {
         if let Some(obj) = node.as_object() {
             if obj.get("type").and_then(Value::as_str) == Some("button")
                 && let Some(icon) = obj.get("icon").and_then(Value::as_str)
@@ -255,17 +251,32 @@ fn panel_view_icons_and_qrcode_visibility_contract() {
             if obj.get("type").and_then(Value::as_str) == Some("qrcode") {
                 qr_nodes.push(node.clone());
             }
+            if obj.get("type").and_then(Value::as_str) == Some("tabs")
+                && let Some(tabs) = obj.get("tabs").and_then(Value::as_array)
+            {
+                for tab in tabs {
+                    if let Some(id) = tab.get("id").and_then(Value::as_str) {
+                        tab_ids.push(id.to_owned());
+                    }
+                }
+            }
             for v in obj.values() {
-                walk(v, button_icons, qr_nodes);
+                walk(v, button_icons, qr_nodes, tab_ids);
             }
         } else if let Some(arr) = node.as_array() {
             for item in arr {
-                walk(item, button_icons, qr_nodes);
+                walk(item, button_icons, qr_nodes, tab_ids);
             }
         }
     }
 
-    walk(&view["root"], &mut button_icons, &mut qr_nodes);
+    walk(
+        &view["root"],
+        &mut button_icons,
+        &mut qr_nodes,
+        &mut tab_ids,
+    );
+    assert_eq!(tab_ids, vec!["http", "tftp", "webhook", "speedtest"]);
     assert!(!button_icons.is_empty());
     for icon in &button_icons {
         assert_ne!(icon, "trash-2", "trash-2 does not exist in gpui-kit-assets");
@@ -280,7 +291,7 @@ fn panel_view_icons_and_qrcode_visibility_contract() {
     assert_eq!(qr_nodes[0]["visible"], json!("$http_has_qr"));
 }
 
-/// 验证网卡变化刷新时，停机服务的失效 IP 会回退至新默认地址，而通配/回环/仍存在 IP 保持不变。
+/// 验证网卡变化刷新时，四个停机服务的失效 IP 会回退至新默认地址，而通配/回环保持不变。
 #[test]
 fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
     let manager = ServiceManager::new();
@@ -298,10 +309,10 @@ fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
     manager.restore_drafts(&json!({
         "http_bind_ip": "192.168.10.5",
         "tftp_bind_ip": "0.0.0.0",
-        "echo_bind_ip": "127.0.0.1"
+        "webhook_bind_ip": "192.168.10.5",
+        "speedtest_bind_ip": "127.0.0.1"
     }));
 
-    // 切换到新网段：旧 Wi-Fi IP 消失，新以太网 IP 上线。
     let switched = vec![
         ListenAddress {
             ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)),
@@ -317,7 +328,8 @@ fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
     let snap = manager.snapshot().unwrap();
     assert_eq!(snap.drafts.http_bind_ip, "10.0.0.8");
     assert_eq!(snap.drafts.tftp_bind_ip, "0.0.0.0");
-    assert_eq!(snap.drafts.echo_bind_ip, "127.0.0.1");
+    assert_eq!(snap.drafts.webhook_bind_ip, "10.0.0.8");
+    assert_eq!(snap.drafts.speedtest_bind_ip, "127.0.0.1");
 }
 
 #[cfg(windows)]

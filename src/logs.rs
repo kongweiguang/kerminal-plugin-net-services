@@ -1,14 +1,14 @@
 //! 有界活动日志缓冲与数据预览脱敏。
 //! @author kongweiguang
 //!
-//! 三个微服各自持有固定容量（30 条）的最新日志队列，避免长时间运行导致内存增长
+//! 各服务各自持有固定容量（30 条）的最新日志队列，避免长时间运行导致内存增长
 //! 或超过宿主 `flat-copy-list` 的 64 项渲染预算。
 
 use std::collections::VecDeque;
 
 use serde::Serialize;
 
-use crate::config::{ECHO_PREVIEW_MAX_CHARS, MAX_LOG_ENTRIES};
+use crate::config::MAX_LOG_ENTRIES;
 
 /// 投影到 `flat-copy-list` 的单条活动记录。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -17,7 +17,7 @@ pub struct LogItem {
     pub id: String,
     /// 等宽主文本（如 `GET /fw.bin · 200 · 1.2 MB`）。
     pub summary: String,
-    /// 分组标题（按类型/状态归类，如 `200` / `RRQ` / `TCP`）。
+    /// 分组标题（按类型/状态归类，如 `200` / `RRQ` / `DOWN`）。
     pub group: String,
     /// 悬停提示，承载完整对端地址或补充说明。
     pub hint: String,
@@ -73,53 +73,25 @@ impl ActivityLog {
     }
 }
 
-/// 将原始字节切片转换为安全的单行可打印 ASCII 或十六进制预览。
-///
-/// 若可打印 ASCII 与常见空白字符占比 >= 70%，输出转义后的文本预览；否则输出
-/// 紧凑十六进制预览，防止控制字符、二进制乱码或超长报文破坏 UI 展示。
-pub fn sanitize_payload_preview(bytes: &[u8]) -> String {
+/// 将二进制或混合字节切片格式化为简洁单行十六进制摘要，避免非文本内容破坏界面。
+pub fn format_binary_summary(bytes: &[u8]) -> String {
     if bytes.is_empty() {
-        return "<empty>".to_owned();
+        return String::new();
     }
-    let sample_len = bytes.len().min(ECHO_PREVIEW_MAX_CHARS);
-    let sample = &bytes[..sample_len];
-    let printable_count = sample
-        .iter()
-        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t'))
-        .count();
-
-    let mut preview = if printable_count * 10 >= sample.len() * 7 {
-        let mut out = String::with_capacity(sample.len());
-        for &b in sample {
-            match b {
-                0x20..=0x7e => out.push(b as char),
-                b'\r' => out.push_str("\\r"),
-                b'\n' => out.push_str("\\n"),
-                b'\t' => out.push_str("\\t"),
-                _ => out.push('.'),
-            }
-            if out.len() >= ECHO_PREVIEW_MAX_CHARS {
-                break;
-            }
+    let hex_len = bytes.len().min(32);
+    let mut out = format!(
+        "[binary {}] hex: ",
+        crate::l10n::format_bytes(bytes.len() as u64)
+    );
+    for (idx, &b) in bytes[..hex_len].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
         }
-        out
-    } else {
-        let hex_bytes = bytes.len().min(20);
-        let mut out = String::from("hex:");
-        for (idx, &b) in bytes[..hex_bytes].iter().enumerate() {
-            if idx > 0 {
-                out.push(' ');
-            }
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
-    };
-
-    if (bytes.len() > sample_len || preview.len() >= ECHO_PREVIEW_MAX_CHARS)
-        && !preview.ends_with("...")
-    {
-        preview.push_str("...");
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
     }
-    preview
+    if bytes.len() > hex_len {
+        out.push_str(" ...");
+    }
+    out
 }

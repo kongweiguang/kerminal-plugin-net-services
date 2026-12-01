@@ -1,4 +1,4 @@
-//! 真实回环网络测试：覆盖 HTTP GET/HEAD/Range/404/403/目录列表、TFTP RRQ/WRQ/blksize/防覆盖与 Echo/Sink TCP+UDP。
+//! 真实回环网络测试：覆盖 HTTP 默认目录页/favicon/index.html/Range、TFTP RRQ/WRQ/防覆盖、Webhook 抓包与内网测速。
 //! @author kongweiguang
 
 use std::{
@@ -10,10 +10,11 @@ use std::{
 
 use kerminal_plugin_net_services::{
     config::TFTP_TEMP_PREFIX,
-    echo_service::{EchoConfig, EchoProtocol, RunningEcho},
     http_service::{HttpConfig, RunningHttp},
     logs::ActivityLog,
+    speedtest_service::{RunningSpeedtest, SpeedtestConfig},
     tftp_service::{RunningTftp, TftpConfig},
+    webhook_service::{RunningWebhook, WebhookConfig, WebhookStore},
 };
 use tempfile::tempdir;
 use tokio::{
@@ -22,10 +23,10 @@ use tokio::{
     sync::watch,
 };
 
-/// 发送原始 HTTP/1.1 请求并返回完整响应字节，避免在测试里引入额外 HTTP 客户端依赖。
-async fn raw_http_request(addr: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
+/// 发送原始 HTTP/1.1 请求字节并返回状态码、响应头与响应体。
+async fn raw_http_bytes(addr: SocketAddr, request: &[u8]) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(request).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
 
@@ -45,7 +46,12 @@ async fn raw_http_request(addr: SocketAddr, request: &str) -> (u16, String, Vec<
     (status, head, body)
 }
 
-/// 验证静态 HTTP 服务的 GET、HEAD、Range、416、404、403（隐藏/穿越）、405 与可选目录索引。
+async fn raw_http_request(addr: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
+    raw_http_bytes(addr, request.as_bytes()).await
+}
+
+/// 验证 HTTP 直链：默认目录浏览（含 curl 按钮与严格转义）、缺失 `/favicon.ico` 返回 204 不入日志、
+/// 有 `index.html` 正常预览、`Range`/`HEAD`/`404`/`403`/`405` 以及关闭目录浏览返回 403。
 #[tokio::test]
 async fn http_service_loopback_contract() {
     let dir = tempdir().unwrap();
@@ -55,12 +61,14 @@ async fn http_service_loopback_contract() {
 
     let logs = Arc::new(Mutex::new(ActivityLog::default()));
     let (tx, _rx) = watch::channel(0u64);
+
+    // 1. 默认模式：directory_listing = true 且目录无 index.html
     let srv = RunningHttp::start(
         HttpConfig {
             root_dir: dir.path().to_path_buf(),
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
-            directory_listing: false,
+            directory_listing: true,
         },
         Arc::clone(&logs),
         tx.clone(),
@@ -68,6 +76,37 @@ async fn http_service_loopback_contract() {
     .await
     .unwrap();
     let addr = srv.bound;
+
+    // 缺失 `/favicon.ico` 必须返回 204 且不计入请求统计与日志
+    let (status, _head, body) = raw_http_request(
+        addr,
+        &format!("GET /favicon.ico HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+    assert_eq!(srv.stats().requests, 0);
+    assert!(logs.lock().unwrap().snapshot().is_empty());
+
+    // `GET /` 无 index.html 时返回 200 现代 HTML 索引页，含下载链接、复制 curl 按钮、严格转义与 CSP，跳过 `.secret`
+    let (status, head, body) = raw_http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.to_ascii_lowercase().contains("text/html"));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-security-policy:")
+    );
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("prefers-color-scheme:dark"));
+    assert!(html.contains("hello.txt"));
+    assert!(html.contains("a&amp;b&#39;1.txt"));
+    assert!(html.contains("data-href=\"/hello.txt\""));
+    assert!(html.contains("curl -fLO"));
+    assert!(!html.contains(".secret"));
 
     // GET 正常文件
     let (status, head, body) = raw_http_request(
@@ -89,7 +128,7 @@ async fn http_service_loopback_contract() {
     assert!(head.to_ascii_lowercase().contains("content-length: 16"));
     assert!(body.is_empty());
 
-    // Range 正向区间
+    // Range 正向区间与后缀区间
     let (status, head, body) = raw_http_request(
         addr,
         &format!(
@@ -104,7 +143,6 @@ async fn http_service_loopback_contract() {
     );
     assert_eq!(body, b"23456");
 
-    // Range 后缀区间
     let (status, _head, body) = raw_http_request(
         addr,
         &format!(
@@ -116,7 +154,7 @@ async fn http_service_loopback_contract() {
     assert_eq!(body, b"cdef");
 
     // Range 越界 -> 416
-    let (status, _head, _body) = raw_http_request(
+    let (status, _, _) = raw_http_request(
         addr,
         &format!(
             "GET /hello.txt HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=999-\r\nConnection: close\r\n\r\n"
@@ -125,15 +163,13 @@ async fn http_service_loopback_contract() {
     .await;
     assert_eq!(status, 416);
 
-    // 不存在 -> 404
+    // 不存在 -> 404；隐藏/穿越 -> 403；POST -> 405
     let (status, _, _) = raw_http_request(
         addr,
         &format!("GET /nope.bin HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     )
     .await;
     assert_eq!(status, 404);
-
-    // 隐藏文件与编码穿越 -> 403
     let (status, _, _) = raw_http_request(
         addr,
         &format!("GET /.secret HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -146,52 +182,49 @@ async fn http_service_loopback_contract() {
     )
     .await;
     assert_eq!(status, 403);
-
-    // 关闭目录列表时根目录 -> 403
     let (status, _, _) = raw_http_request(
         addr,
-        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert_eq!(status, 403);
-
-    // 非 GET/HEAD -> 405
-    let (status, _, _) = raw_http_request(
-        addr,
-        &format!("POST /hello.txt HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        &format!(
+            "POST /hello.txt HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
     )
     .await;
     assert_eq!(status, 405);
 
-    assert!(srv.stats().requests >= 9);
+    // 存在 index.html 时，GET / 直接返回静态页面内容
+    fs::write(dir.path().join("index.html"), b"<h1>Static Site</h1>").unwrap();
+    let (status, _head, body) = raw_http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"<h1>Static Site</h1>");
+
     assert!(srv.stop(Duration::from_secs(2)).await);
 
-    // 开启目录列表：返回转义后的 HTML，且绝不列出 `.secret`。
-    let srv_list = RunningHttp::start(
+    // 2. 显式关闭目录浏览且移除 index.html -> GET / 返回 403
+    fs::remove_file(dir.path().join("index.html")).unwrap();
+    let srv_no_list = RunningHttp::start(
         HttpConfig {
             root_dir: dir.path().to_path_buf(),
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
-            directory_listing: true,
+            directory_listing: false,
         },
         logs,
         tx,
     )
     .await
     .unwrap();
-    let list_addr = srv_list.bound;
-    let (status, head, body) = raw_http_request(
-        list_addr,
-        &format!("GET / HTTP/1.1\r\nHost: {list_addr}\r\nConnection: close\r\n\r\n"),
+    let no_list_addr = srv_no_list.bound;
+    let (status, _, _) = raw_http_request(
+        no_list_addr,
+        &format!("GET / HTTP/1.1\r\nHost: {no_list_addr}\r\nConnection: close\r\n\r\n"),
     )
     .await;
-    assert_eq!(status, 200);
-    assert!(head.to_ascii_lowercase().contains("text/html"));
-    let html = String::from_utf8(body).unwrap();
-    assert!(html.contains("hello.txt"));
-    assert!(html.contains("a&amp;b&#39;1.txt"));
-    assert!(!html.contains(".secret"));
-    assert!(srv_list.stop(Duration::from_secs(2)).await);
+    assert_eq!(status, 403);
+    assert!(srv_no_list.stop(Duration::from_secs(2)).await);
 }
 
 fn build_tftp_req(opcode: u16, filename: &str, opts: &[(&str, &str)]) -> Vec<u8> {
@@ -220,7 +253,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
     let logs = Arc::new(Mutex::new(ActivityLog::default()));
     let (tx, _rx) = watch::channel(0u64);
 
-    // 1. 默认只读模式
     let srv_ro = RunningTftp::start(
         TftpConfig {
             root_dir: dir.path().to_path_buf(),
@@ -235,7 +267,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
     .unwrap();
     let server_addr = srv_ro.bound;
 
-    // 1a. RRQ 默认 512 字节块读取，并验证服务器使用独立临时 TID 端口回包。
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let rrq = build_tftp_req(1, "firmware.bin", &[]);
     client.send_to(&rrq, server_addr).await.unwrap();
@@ -259,8 +290,7 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
         } else {
             transfer_tid = Some(from);
         }
-        let op = u16::from_be_bytes([buf[0], buf[1]]);
-        assert_eq!(op, 3, "expected DATA packet");
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 3);
         let blk = u16::from_be_bytes([buf[2], buf[3]]);
         assert_eq!(blk, expected_block);
         let chunk = &buf[4..len];
@@ -275,7 +305,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
     }
     assert_eq!(received, sample);
 
-    // 1b. RRQ 携带 blksize=1024 与 tsize=0 选项协商。
     let client2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let rrq_opt = build_tftp_req(1, "firmware.bin", &[("blksize", "1024"), ("tsize", "0")]);
     client2.send_to(&rrq_opt, server_addr).await.unwrap();
@@ -283,11 +312,10 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 6, "expected OACK");
+    assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 6);
     let oack_text = String::from_utf8_lossy(&buf[2..len]);
     assert!(oack_text.contains("blksize\x001024\x00"));
     assert!(oack_text.contains("tsize\x002500\x00"));
-    // ACK(0) 确认 OACK
     client2.send_to(&[0, 4, 0, 0], tid).await.unwrap();
 
     let mut received_opt = Vec::new();
@@ -312,10 +340,9 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
             break;
         }
     }
-    assert_eq!(blocks, 3); // 1024 + 1024 + 452
+    assert_eq!(blocks, 3);
     assert_eq!(received_opt, sample);
 
-    // 1c. 只读模式下 WRQ 必须返回 ERROR(2) Access violation。
     let wrq_denied = build_tftp_req(2, "new.bin", &[]);
     client2.send_to(&wrq_denied, server_addr).await.unwrap();
     let (len, _) = tokio::time::timeout(Duration::from_secs(2), client2.recv_from(&mut buf))
@@ -329,7 +356,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
 
     assert!(srv_ro.stop(Duration::from_secs(2)).await);
 
-    // 2. 开启写入模式（WRQ + blksize=1024，且禁止覆盖已有文件）
     let srv_rw = RunningTftp::start(
         TftpConfig {
             root_dir: dir.path().to_path_buf(),
@@ -378,7 +404,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
         upload_data
     );
 
-    // 尝试覆盖已有 uploaded.bin -> 必须返回 ERROR(6) File already exists 且不改原文件。
     let wrq_exists = build_tftp_req(2, "uploaded.bin", &[]);
     uploader.send_to(&wrq_exists, rw_addr).await.unwrap();
     let (_len, _) = tokio::time::timeout(Duration::from_secs(2), uploader.recv_from(&mut buf))
@@ -392,7 +417,6 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
         upload_data
     );
 
-    // 发起半途中断的 WRQ 后立即停止服务，确认不会残留任何隐藏临时文件。
     let wrq_partial = build_tftp_req(2, "incomplete.bin", &[]);
     uploader.send_to(&wrq_partial, rw_addr).await.unwrap();
     let (_len, _tid) = tokio::time::timeout(Duration::from_secs(2), uploader.recv_from(&mut buf))
@@ -411,106 +435,162 @@ async fn tftp_service_loopback_rrq_wrq_and_options() {
     assert!(!dir.path().join("incomplete.bin").exists());
 }
 
-/// 验证真实回环 TCP 与 UDP 的 Echo（回显）与 Sink（静默丢弃）模式及优雅停止。
+/// 验证本地 Webhook 抓包服务：自定义响应码、实时捕获 Method/Path/Headers/Body、忽略 favicon 以及超大体 413 限流。
 #[tokio::test]
-async fn echo_service_loopback_tcp_and_udp_modes() {
-    let logs = Arc::new(Mutex::new(ActivityLog::default()));
+async fn webhook_service_loopback_capture_and_limit() {
+    let store = Arc::new(Mutex::new(WebhookStore::default()));
     let (tx, _rx) = watch::channel(0u64);
-
-    // 1. TCP Echo
-    let tcp_echo = RunningEcho::start(
-        EchoConfig {
-            protocol: EchoProtocol::Tcp,
+    let srv = RunningWebhook::start(
+        WebhookConfig {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
-            echo_back: true,
+            status_code: 201,
         },
-        Arc::clone(&logs),
-        tx.clone(),
-    )
-    .await
-    .unwrap();
-    let mut stream = TcpStream::connect(tcp_echo.bound).await.unwrap();
-    stream.write_all(b"ping-tcp").await.unwrap();
-    let mut buf = [0u8; 32];
-    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&buf[..n], b"ping-tcp");
-    drop(stream);
-    assert!(tcp_echo.stats().bytes_rx >= 8);
-    assert!(tcp_echo.stats().bytes_tx >= 8);
-    assert!(tcp_echo.stop(Duration::from_secs(2)).await);
-
-    // 2. TCP Sink
-    let tcp_sink = RunningEcho::start(
-        EchoConfig {
-            protocol: EchoProtocol::Tcp,
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            echo_back: false,
-        },
-        Arc::clone(&logs),
-        tx.clone(),
-    )
-    .await
-    .unwrap();
-    let mut sink_stream = TcpStream::connect(tcp_sink.bound).await.unwrap();
-    sink_stream.write_all(b"drop-me").await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_millis(120), sink_stream.read(&mut buf)).await;
-    assert!(reply.is_err(), "sink mode must not echo bytes back");
-    drop(sink_stream);
-    assert!(tcp_sink.stats().bytes_rx >= 7);
-    assert_eq!(tcp_sink.stats().bytes_tx, 0);
-    assert!(tcp_sink.stop(Duration::from_secs(2)).await);
-
-    // 3. UDP Echo
-    let udp_echo = RunningEcho::start(
-        EchoConfig {
-            protocol: EchoProtocol::Udp,
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            echo_back: true,
-        },
-        Arc::clone(&logs),
-        tx.clone(),
-    )
-    .await
-    .unwrap();
-    let udp_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    udp_client
-        .send_to(b"hello-udp", udp_echo.bound)
-        .await
-        .unwrap();
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp_client.recv_from(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&buf[..n], b"hello-udp");
-    assert!(udp_echo.stop(Duration::from_secs(2)).await);
-
-    // 4. UDP Sink
-    let udp_sink = RunningEcho::start(
-        EchoConfig {
-            protocol: EchoProtocol::Udp,
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            echo_back: false,
-        },
-        logs,
+        Arc::clone(&store),
         tx,
     )
     .await
     .unwrap();
-    udp_client
-        .send_to(b"silent-udp", udp_sink.bound)
-        .await
-        .unwrap();
-    let no_reply =
-        tokio::time::timeout(Duration::from_millis(120), udp_client.recv_from(&mut buf)).await;
-    assert!(no_reply.is_err(), "UDP sink must not reply");
-    assert!(udp_sink.stats().bytes_rx >= 10);
-    assert_eq!(udp_sink.stats().bytes_tx, 0);
-    assert!(udp_sink.stop(Duration::from_secs(2)).await);
+    let addr = srv.bound;
+
+    // 1. 正常 POST JSON 回调
+    let payload = r#"{"event":"deploy","ok":true}"#;
+    let (status, _, resp_body) = raw_http_request(
+        addr,
+        &format!(
+            "POST /hook?env=prod HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Custom-Sig: abc123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(resp_body, b"created\n");
+
+    // 2. GET /favicon.ico 返回 204 且不写入捕获列表
+    let (status, _, _) = raw_http_request(
+        addr,
+        &format!("GET /favicon.ico HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // 3. 超过 1 MiB 的大请求体返回 413 且不崩溃、不污染列表
+    let oversized_len = 1024 * 1024 + 128;
+    let mut big_req = format!(
+        "POST /huge HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    big_req.resize(big_req.len() + oversized_len, b'a');
+    let (status, _, _) = raw_http_bytes(addr, &big_req).await;
+    assert_eq!(status, 413);
+
+    let captured = store.lock().unwrap().snapshot(20);
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[0].path_and_query, "/hook?env=prod");
+    assert_eq!(captured[0].content_type, "application/json");
+    assert!(captured[0].headers_text.contains("x-custom-sig: abc123"));
+    assert_eq!(captured[0].body_preview, payload);
+    assert!(!captured[0].truncated);
+    assert_eq!(srv.stats().requests, 1);
+
+    assert!(srv.stop(Duration::from_secs(2)).await);
+}
+
+/// 验证流式内网测速服务：`GET /` 说明页、`GET /down?mb=1` 精确 1 MiB、`PUT /up` 速率报告与超限拒绝。
+#[tokio::test]
+async fn speedtest_service_loopback_down_up_and_limits() {
+    let logs = Arc::new(Mutex::new(ActivityLog::default()));
+    let (tx, _rx) = watch::channel(0u64);
+    let srv = RunningSpeedtest::start(
+        SpeedtestConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+        },
+        Arc::clone(&logs),
+        tx,
+    )
+    .await
+    .unwrap();
+    let addr = srv.bound;
+
+    // 1. GET / 返回友好说明文本
+    let (status, _, body) = raw_http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8(body).unwrap().contains("/down?mb=64"));
+
+    // 2. GET /down?mb=1 返回精确 1 MiB 零字节流并记录下行速率
+    let (status, head, body) = raw_http_request(
+        addr,
+        &format!("GET /down?mb=1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-length: 1048576")
+    );
+    assert_eq!(body.len(), 1024 * 1024);
+    assert!(body.iter().all(|&b| b == 0));
+
+    // 等待下行后台写任务完成 shutdown 并写入日志
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. 超出 512 MiB 下行参数 -> 400
+    let (status, _, _) = raw_http_request(
+        addr,
+        &format!("GET /down?mb=999 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // 4. PUT /up 上传 1 MiB 返回包含 MiB 与 Mbps 的纯文本报告
+    let up_len = 1024 * 1024;
+    let mut up_req = format!(
+        "PUT /up HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {up_len}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    up_req.resize(up_req.len() + up_len, 0u8);
+    let (status, _, body) = raw_http_bytes(addr, &up_req).await;
+    assert_eq!(status, 200);
+    let report = String::from_utf8(body).unwrap();
+    assert!(
+        report.contains("Uploaded 1.0 MiB"),
+        "unexpected report: {report}"
+    );
+    assert!(report.contains("Mbps"), "unexpected report: {report}");
+
+    // 5. 声明超过 512 MiB 上行 -> 立即 413 拒绝
+    let over_limit = 513u64 * 1024 * 1024;
+    let (status, _, _) = raw_http_request(
+        addr,
+        &format!(
+            "PUT /up HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {over_limit}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 413);
+
+    let items = logs.lock().unwrap().snapshot();
+    assert!(
+        items.len() >= 2,
+        "expected DOWN and UP records, got: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.group == "DOWN" && i.summary.contains("Mbps"))
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.group == "UP" && i.summary.contains("Mbps"))
+    );
+    assert_eq!(srv.stats().tests, 2);
+
+    assert!(srv.stop(Duration::from_secs(2)).await);
 }

@@ -11,15 +11,15 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{BROADCAST_THROTTLE, VIEW_ID, VIEW_STATE_VERSION},
-    echo_service::EchoProtocol,
+    config::{BROADCAST_THROTTLE, MAX_WEBHOOK_REQUESTS, VIEW_ID, VIEW_STATE_VERSION},
     error::{AppError, ErrorKind},
-    l10n::Key,
+    l10n::{Key, Locale},
     manager::{
-        EchoStartInput, HttpStartInput, ServiceKind, ServiceManager, TftpStartInput,
-        project_full_view_data, project_live_patch, project_mcp_services,
+        HttpStartInput, ServiceKind, ServiceManager, SpeedtestStartInput, TftpStartInput,
+        WebhookStartInput, project_full_view_data, project_live_patch, project_mcp_services,
     },
     net::parse_port_str,
+    webhook_service::{parse_webhook_status_code, validate_webhook_status_code},
 };
 
 /// 视图实例与后台节流推送协调器。
@@ -51,7 +51,6 @@ impl ViewRegistry {
                     if rx.changed().await.is_err() {
                         return;
                     }
-                    // 节流窗口内合并高频流量变更，既保持界面实时感又避免拥塞 NDJSON 写通道。
                     tokio::time::sleep(BROADCAST_THROTTLE).await;
                     let _ = rx.borrow_and_update();
 
@@ -79,7 +78,7 @@ impl ViewRegistry {
         });
     }
 
-    /// `view.open`：登记视图实例、恢复停机服务的草稿配置并返回完整实时快照。
+    /// `view.open`：登记视图实例、刷新最新本机网卡、恢复停机服务的草稿配置并返回完整实时快照。
     pub async fn open(
         self: &Arc<Self>,
         context: &Context,
@@ -167,12 +166,23 @@ impl ViewRegistry {
                     )
                     .await;
             }
-            "echo-copy-endpoint" => {
+            "webhook-copy-url" => {
                 return self
                     .copy_endpoint(
                         context,
                         caller.as_deref(),
-                        ServiceKind::Echo,
+                        ServiceKind::Webhook,
+                        item_key,
+                        cancel,
+                    )
+                    .await;
+            }
+            "speedtest-copy-url" => {
+                return self
+                    .copy_endpoint(
+                        context,
+                        caller.as_deref(),
+                        ServiceKind::Speedtest,
                         item_key,
                         cancel,
                     )
@@ -200,12 +210,28 @@ impl ViewRegistry {
                     )
                     .await;
             }
-            "echo-copy-log" => {
+            "webhook-copy-request" => {
                 return self
                     .copy_log(
                         context,
                         caller.as_deref(),
-                        ServiceKind::Echo,
+                        ServiceKind::Webhook,
+                        item_key,
+                        cancel,
+                    )
+                    .await;
+            }
+            "webhook-copy-body" => {
+                return self
+                    .copy_webhook_body(context, caller.as_deref(), cancel)
+                    .await;
+            }
+            "speedtest-copy-log" => {
+                return self
+                    .copy_log(
+                        context,
+                        caller.as_deref(),
+                        ServiceKind::Speedtest,
                         item_key,
                         cancel,
                     )
@@ -225,7 +251,6 @@ impl ViewRegistry {
         if let Some(obj) = patch.as_object_mut() {
             obj.insert("error".into(), Value::Null);
             obj.insert("show_error".into(), Value::Bool(false));
-            // 启停或切 IP 后清空该服务复制高亮，避免误标旧条目。
             match action {
                 "http-start" | "http-stop" | "http-select-ip" => {
                     obj.insert("http_copied_ip".into(), json!(""));
@@ -239,11 +264,21 @@ impl ViewRegistry {
                 "tftp-clear-logs" => {
                     obj.insert("tftp_copied_log".into(), json!(""));
                 }
-                "echo-start" | "echo-stop" | "echo-select-ip" => {
-                    obj.insert("echo_copied_ip".into(), json!(""));
+                "webhook-start" | "webhook-stop" | "webhook-select-ip" => {
+                    obj.insert("webhook_copied_ip".into(), json!(""));
                 }
-                "echo-clear-logs" => {
-                    obj.insert("echo_copied_log".into(), json!(""));
+                "webhook-select-request" | "webhook-clear-requests" => {
+                    obj.insert("webhook_copied_req".into(), json!(""));
+                    obj.insert(
+                        "webhook_copy_body_label".into(),
+                        json!(Locale::detect().text(Key::WebhookCopyBody)),
+                    );
+                }
+                "speedtest-start" | "speedtest-stop" | "speedtest-select-ip" => {
+                    obj.insert("speedtest_copied_ip".into(), json!(""));
+                }
+                "speedtest-clear-logs" => {
+                    obj.insert("speedtest_copied_log".into(), json!(""));
                 }
                 _ => {}
             }
@@ -280,7 +315,7 @@ impl ViewRegistry {
         }))
     }
 
-    /// `view.close`：仅注销视图实例，绝不停止正在运行的后台微服。
+    /// `view.close`：仅注销视图实例，绝不停止正在运行的后台服务。
     pub async fn close(&self, params: Value) -> Result<Value> {
         let instance = instance_id(&params)?;
         let mut instances = self.instances.lock().await;
@@ -288,7 +323,7 @@ impl ViewRegistry {
         self.snapshot_state()
     }
 
-    /// `mcp.call`：执行清单声明的 `list_services` / `start_service` / `stop_service` 工具。
+    /// `mcp.call`：执行清单声明的 `list_services` / `start_service` / `stop_service` / `list_webhook_requests`。
     pub async fn mcp_call(
         self: &Arc<Self>,
         context: &Context,
@@ -313,7 +348,7 @@ impl ViewRegistry {
                 let snap = self.manager.snapshot().map_err(map_app_error)?;
                 let structured = project_mcp_services(&snap);
                 let text = format!(
-                    "http={}, tftp={}, echo={}",
+                    "http={}, tftp={}, webhook={}, speedtest={}",
                     if snap.http.running {
                         snap.http.active_url.as_str()
                     } else {
@@ -324,8 +359,13 @@ impl ViewRegistry {
                     } else {
                         "stopped"
                     },
-                    if snap.echo.running {
-                        snap.echo.active_endpoint.as_str()
+                    if snap.webhook.running {
+                        snap.webhook.active_url.as_str()
+                    } else {
+                        "stopped"
+                    },
+                    if snap.speedtest.running {
+                        snap.speedtest.active_url.as_str()
                     } else {
                         "stopped"
                     },
@@ -396,25 +436,37 @@ impl ViewRegistry {
                             .await
                             .map(|_| ())
                     }
-                    ServiceKind::Echo => {
-                        let protocol = match args.get("protocol").and_then(Value::as_str) {
-                            Some(raw) => match EchoProtocol::parse(raw) {
-                                Ok(p) => Some(p),
-                                Err(err) => return Ok(mcp_err(err)),
+                    ServiceKind::Webhook => {
+                        let status_code = match args.get("status_code") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => match v
+                                .as_u64()
+                                .and_then(|n| u16::try_from(n).ok())
+                                .map(validate_webhook_status_code)
+                            {
+                                Some(Ok(code)) => Some(code),
+                                _ => {
+                                    return Ok(mcp_err(AppError::new(
+                                        ErrorKind::Input,
+                                        Key::ErrorStatusCodeInvalid,
+                                    )));
+                                }
                             },
-                            None => None,
                         };
-                        let echo_back = args.get("echo_back").and_then(Value::as_bool);
                         self.manager
-                            .start_echo(EchoStartInput {
-                                protocol,
+                            .start_webhook(WebhookStartInput {
                                 bind_ip,
                                 port,
-                                echo_back,
+                                status_code,
                             })
                             .await
                             .map(|_| ())
                     }
+                    ServiceKind::Speedtest => self
+                        .manager
+                        .start_speedtest(SpeedtestStartInput { bind_ip, port })
+                        .await
+                        .map(|_| ()),
                 };
 
                 if let Err(err) = start_res {
@@ -438,14 +490,19 @@ impl ViewRegistry {
                 let stopped = match target.trim().to_ascii_lowercase().as_str() {
                     "http" => self.manager.stop_http().await,
                     "tftp" => self.manager.stop_tftp().await,
-                    "echo" => self.manager.stop_echo().await,
+                    "webhook" => self.manager.stop_webhook().await,
+                    "speedtest" => self.manager.stop_speedtest().await,
                     "all" => {
                         let h = self.manager.stop_http().await;
                         let t = self.manager.stop_tftp().await;
-                        let e = self.manager.stop_echo().await;
-                        match (h, t, e) {
-                            (Ok(a), Ok(b), Ok(c)) => Ok(a || b || c),
-                            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => Err(err),
+                        let w = self.manager.stop_webhook().await;
+                        let s = self.manager.stop_speedtest().await;
+                        match (h, t, w, s) {
+                            (Ok(a), Ok(b), Ok(c), Ok(d)) => Ok(a || b || c || d),
+                            (Err(err), _, _, _)
+                            | (_, Err(err), _, _)
+                            | (_, _, Err(err), _)
+                            | (_, _, _, Err(err)) => Err(err),
                         }
                     }
                     _ => Err(AppError::new(ErrorKind::Input, Key::ErrorServiceInvalid)),
@@ -459,6 +516,26 @@ impl ViewRegistry {
                 Ok(mcp_ok(
                     format!("Stopped {target}"),
                     project_mcp_services(&snap),
+                ))
+            }
+            "list_webhook_requests" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(MAX_WEBHOOK_REQUESTS))
+                    .unwrap_or(MAX_WEBHOOK_REQUESTS)
+                    .clamp(1, MAX_WEBHOOK_REQUESTS);
+                let requests = match self.manager.list_webhook_requests(limit) {
+                    Ok(items) => items,
+                    Err(err) => return Ok(mcp_err(err)),
+                };
+                let text = format!("Captured {} webhook request(s)", requests.len());
+                Ok(mcp_ok(
+                    text,
+                    json!({
+                        "count": requests.len(),
+                        "requests": requests,
+                    }),
                 ))
             }
             other => Err(Error::new(-32602, format!("unknown mcp tool: {other}"))),
@@ -546,38 +623,66 @@ impl ViewRegistry {
                 Ok(())
             }
 
-            "echo-start" => {
-                let protocol = match payload.get("echo_protocol").and_then(Value::as_str) {
-                    Some(raw) => Some(EchoProtocol::parse(raw)?),
-                    None => None,
-                };
+            "webhook-start" => {
                 let bind_ip = payload
-                    .get("echo_bind_ip")
+                    .get("webhook_bind_ip")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let port = match payload.get("echo_port").and_then(Value::as_str) {
+                let port = match payload.get("webhook_port").and_then(Value::as_str) {
                     Some(raw) => Some(parse_port_str(raw)?),
                     None => None,
                 };
-                let echo_back = payload.get("echo_back").and_then(Value::as_bool);
+                let status_code = match payload.get("webhook_status_code").and_then(Value::as_str) {
+                    Some(raw) => Some(parse_webhook_status_code(raw)?),
+                    None => None,
+                };
                 self.manager
-                    .start_echo(EchoStartInput {
-                        protocol,
+                    .start_webhook(WebhookStartInput {
                         bind_ip,
                         port,
-                        echo_back,
+                        status_code,
                     })
                     .await
                     .map(|_| ())
             }
-            "echo-stop" => self.manager.stop_echo().await.map(|_| ()),
-            "echo-select-ip" => {
+            "webhook-stop" => self.manager.stop_webhook().await.map(|_| ()),
+            "webhook-select-ip" => {
                 let ip = item_key
                     .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
-                self.manager.select_active_ip(ServiceKind::Echo, ip)
+                self.manager.select_active_ip(ServiceKind::Webhook, ip)
             }
-            "echo-clear-logs" => {
-                self.manager.clear_logs(ServiceKind::Echo);
+            "webhook-select-request" => {
+                let id =
+                    item_key.ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorInternal))?;
+                self.manager.select_webhook_request(id)
+            }
+            "webhook-clear-requests" => {
+                self.manager.clear_logs(ServiceKind::Webhook);
+                Ok(())
+            }
+
+            "speedtest-start" => {
+                let bind_ip = payload
+                    .get("speedtest_bind_ip")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let port = match payload.get("speedtest_port").and_then(Value::as_str) {
+                    Some(raw) => Some(parse_port_str(raw)?),
+                    None => None,
+                };
+                self.manager
+                    .start_speedtest(SpeedtestStartInput { bind_ip, port })
+                    .await
+                    .map(|_| ())
+            }
+            "speedtest-stop" => self.manager.stop_speedtest().await.map(|_| ()),
+            "speedtest-select-ip" => {
+                let ip = item_key
+                    .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
+                self.manager.select_active_ip(ServiceKind::Speedtest, ip)
+            }
+            "speedtest-clear-logs" => {
+                self.manager.clear_logs(ServiceKind::Speedtest);
                 Ok(())
             }
 
@@ -595,9 +700,7 @@ impl ViewRegistry {
     ) -> Result<Value> {
         let (ip, text) = match self.manager.copyable_endpoint(kind, item_key) {
             Ok(pair) => pair,
-            Err(err) => {
-                return self.inline_error(context, caller, err).await;
-            }
+            Err(err) => return self.inline_error(context, caller, err).await,
         };
         context
             .request("clipboard.write", json!({ "text": text }), cancel)
@@ -606,7 +709,8 @@ impl ViewRegistry {
         let copied_field = match kind {
             ServiceKind::Http => "http_copied_ip",
             ServiceKind::Tftp => "tftp_copied_ip",
-            ServiceKind::Echo => "echo_copied_ip",
+            ServiceKind::Webhook => "webhook_copied_ip",
+            ServiceKind::Speedtest => "speedtest_copied_ip",
         };
         Ok(json!({
             "patch": {
@@ -644,11 +748,34 @@ impl ViewRegistry {
         let copied_field = match kind {
             ServiceKind::Http => "http_copied_log",
             ServiceKind::Tftp => "tftp_copied_log",
-            ServiceKind::Echo => "echo_copied_log",
+            ServiceKind::Webhook => "webhook_copied_req",
+            ServiceKind::Speedtest => "speedtest_copied_log",
         };
         Ok(json!({
             "patch": {
                 copied_field: id,
+                "error": Value::Null,
+                "show_error": false,
+            }
+        }))
+    }
+
+    async fn copy_webhook_body(
+        &self,
+        context: &Context,
+        caller: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let body = match self.manager.selected_webhook_body() {
+            Ok(body) => body,
+            Err(err) => return self.inline_error(context, caller, err).await,
+        };
+        context
+            .request("clipboard.write", json!({ "text": body }), cancel)
+            .await?;
+        Ok(json!({
+            "patch": {
+                "webhook_copy_body_label": Locale::detect().text(Key::WebhookCopiedBody),
                 "error": Value::Null,
                 "show_error": false,
             }

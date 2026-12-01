@@ -1,9 +1,9 @@
-//! 只读直链静态 HTTP 微服（基于 axum 0.8）。
+//! 只读直链静态 HTTP 服务（基于 axum 0.8）。
 //! @author kongweiguang
 //!
-//! 仅开放 `GET` 与 `HEAD`，支持 HTTP `Range` 断点续传与可选只读目录索引；所有路径解析
-//! 严格走共享沙箱，杜绝符号链接、重解析点、隐藏文件与路径穿越，适合内网 `curl`/`wget`
-//! 拉取固件、脚本与安装包。
+//! 仅开放 `GET` 与 `HEAD`，支持 HTTP `Range` 断点续传、静态网页（`index.html`）预览
+//! 以及自适应浅/深色主题的现代只读目录浏览页（默认开启，内置每文件一键复制 `curl`）。
+//! 当根目录不存在 `favicon.ico` 时静默返回 `204 No Content` 且不污染请求日志。
 
 use std::{
     fs,
@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 use axum::{
@@ -34,7 +35,7 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 use crate::{
     error::{AppError, AppResult, ErrorKind},
-    l10n::{Key, format_bytes},
+    l10n::{Key, format_bytes, format_utc_datetime},
     logs::ActivityLog,
     sandbox::{self, ResolveError},
 };
@@ -65,7 +66,7 @@ struct HttpRuntime {
     change_tx: watch::Sender<u64>,
 }
 
-/// 正在运行的 HTTP 微服句柄。
+/// 正在运行的 HTTP 服务句柄。
 pub struct RunningHttp {
     pub bound: SocketAddr,
     pub canonical_root: PathBuf,
@@ -149,7 +150,7 @@ impl RunningHttp {
     }
 }
 
-/// 统一处理所有 HTTP 请求：校验方法、解码并沙箱化路径、输出静态文件或只读目录列表。
+/// 统一处理所有 HTTP 请求：校验方法、静默处理缺失的 `/favicon.ico`、沙箱解析并记录日志。
 async fn handle_request(
     State(runtime): State<Arc<HttpRuntime>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -173,65 +174,94 @@ async fn handle_request(
     }
 
     let is_head = method == Method::HEAD;
-    let (response, sent_bytes) = serve_path(&runtime, &raw_uri_path, &headers, is_head).await;
-    let status = response.status();
-    record_request(&runtime, &method, &raw_uri_path, status, sent_bytes, peer);
+    let (response, sent_bytes, log_this) =
+        serve_path(&runtime, &raw_uri_path, &headers, is_head).await;
+    if log_this {
+        record_request(
+            &runtime,
+            &method,
+            &raw_uri_path,
+            response.status(),
+            sent_bytes,
+            peer,
+        );
+    }
     response
 }
 
-/// 解析请求路径并构造对应的文件内容、Range 分片或目录索引响应。
+/// 解析请求路径并构造对应的文件内容、Range 分片或目录索引响应；第三项指示是否写入请求日志。
 async fn serve_path(
     runtime: &HttpRuntime,
     raw_uri_path: &str,
     headers: &HeaderMap,
     is_head: bool,
-) -> (Response, u64) {
+) -> (Response, u64, bool) {
     let trimmed = raw_uri_path.trim_start_matches('/').trim_end_matches('/');
     let decoded = match percent_decode(trimmed) {
         Some(decoded) => decoded,
-        None => return (plain_response(StatusCode::BAD_REQUEST, "Bad Request"), 0),
+        None => {
+            return (
+                plain_response(StatusCode::BAD_REQUEST, "Bad Request"),
+                0,
+                true,
+            );
+        }
     };
 
     let segments = match sandbox::normalize_optional_rel_path(&decoded) {
         Ok(segments) => segments,
-        Err(_) => return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0),
+        Err(_) => return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0, true),
     };
 
     let resolved = match sandbox::resolve_existing_path(&runtime.canonical_root, &segments, true) {
         Ok(path) => path,
         Err(ResolveError::NotFound) => {
-            return (plain_response(StatusCode::NOT_FOUND, "Not Found"), 0);
+            // 浏览器访问页面时会自动请求 `/favicon.ico`；根目录无此文件时返回 204
+            // 且不写入「最近请求」日志，避免每次打开浏览器都刷一条无意义的 404。
+            if segments.len() == 1 && segments[0] == "favicon.ico" {
+                let resp = Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::CACHE_CONTROL, "max-age=3600")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                return (resp, 0, false);
+            }
+            return (plain_response(StatusCode::NOT_FOUND, "Not Found"), 0, true);
         }
         Err(ResolveError::Forbidden) => {
-            return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0);
+            return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0, true);
         }
     };
 
     let meta = match tokio::fs::symlink_metadata(&resolved).await {
         Ok(meta) if !sandbox::is_symlink_or_reparse(&meta) => meta,
-        Ok(_) => return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0),
-        Err(_) => return (plain_response(StatusCode::NOT_FOUND, "Not Found"), 0),
+        Ok(_) => return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0, true),
+        Err(_) => return (plain_response(StatusCode::NOT_FOUND, "Not Found"), 0, true),
     };
 
     if meta.is_dir() {
-        if runtime.directory_listing {
-            return render_directory_listing(&resolved, &segments, is_head);
-        }
-        // 目录列表关闭时，若存在安全的 index.html 则直接返回，否则返回 403。
-        let mut index_segments = segments;
+        // 优先预览目录内的 `index.html`（静态站点开箱即用）；不存在时再按开关渲染只读索引页。
+        let mut index_segments = segments.clone();
         index_segments.push("index.html".to_owned());
         if let Ok(index_path) =
             sandbox::resolve_existing_path(&runtime.canonical_root, &index_segments, false)
         {
-            return serve_file(&index_path, headers, is_head).await;
+            let (resp, sent) = serve_file(&index_path, headers, is_head).await;
+            return (resp, sent, true);
+        }
+        if runtime.directory_listing {
+            let (resp, sent) = render_directory_listing(&resolved, &segments, is_head);
+            return (resp, sent, true);
         }
         return (
             plain_response(StatusCode::FORBIDDEN, "Directory listing disabled"),
             0,
+            true,
         );
     }
 
-    serve_file(&resolved, headers, is_head).await
+    let (resp, sent) = serve_file(&resolved, headers, is_head).await;
+    (resp, sent, true)
 }
 
 /// 按流式方式输出常规文件，完整支持单区间 `Range: bytes=...` 请求。
@@ -316,14 +346,24 @@ async fn serve_file(path: &Path, headers: &HeaderMap, is_head: bool) -> (Respons
     (resp, if is_head { 0 } else { total_len })
 }
 
-/// 渲染只读 HTML 目录索引：自动跳过隐藏项与符号链接/重解析点，并对全部文本做 HTML 转义。
+struct DirRow {
+    is_dir: bool,
+    name: String,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+/// 渲染现代浅/深色自适应的只读 HTML 目录索引页：
+/// - 显示面包屑导航、返回上级、文件名直链、大小、修改时间（UTC）；
+/// - 每个文件提供「复制 curl」按钮，纯内联极简 JS（兼容局域网明文 HTTP 剪贴板回退），无外部 CDN；
+/// - 自动跳过隐藏项与符号链接/重解析点，所有动态文本与属性均严格 HTML 转义并附带 CSP 头部。
 fn render_directory_listing(dir: &Path, segments: &[String], is_head: bool) -> (Response, u64) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return (plain_response(StatusCode::FORBIDDEN, "Forbidden"), 0),
     };
 
-    let mut rows: Vec<(bool, String, u64)> = Vec::new();
+    let mut rows: Vec<DirRow> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -338,15 +378,27 @@ fn render_directory_listing(dir: &Path, segments: &[String], is_head: bool) -> (
         if sandbox::is_symlink_or_reparse(&meta) {
             continue;
         }
+        let modified = meta.modified().ok();
         if meta.is_dir() {
-            rows.push((true, name_str.to_owned(), 0));
+            rows.push(DirRow {
+                is_dir: true,
+                name: name_str.to_owned(),
+                size: 0,
+                modified,
+            });
         } else if meta.is_file() {
-            rows.push((false, name_str.to_owned(), meta.len()));
+            rows.push(DirRow {
+                is_dir: false,
+                name: name_str.to_owned(),
+                size: meta.len(),
+                modified,
+            });
         }
     }
     rows.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
     let display_dir = if segments.is_empty() {
@@ -361,14 +413,55 @@ fn render_directory_listing(dir: &Path, segments: &[String], is_head: bool) -> (
         format!("/{}/", encoded.join("/"))
     };
 
-    let mut html = String::with_capacity(1024);
-    html.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of ");
+    // 面包屑导航 HTML
+    let mut breadcrumb = String::from("<a href=\"/\">/</a>");
+    let mut acc_href = String::from("/");
+    for seg in segments {
+        acc_href.push_str(&percent_encode_segment(seg));
+        acc_href.push('/');
+        breadcrumb.push_str("<span class=\"sep\">/</span><a href=\"");
+        breadcrumb.push_str(&escape_html(&acc_href));
+        breadcrumb.push_str("\">");
+        breadcrumb.push_str(&escape_html(seg));
+        breadcrumb.push_str("</a>");
+    }
+
+    let mut html = String::with_capacity(4096);
+    html.push_str("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    html.push_str("<title>Index of ");
     html.push_str(&escape_html(&display_dir));
-    html.push_str("</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#1f2328}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #e5e7eb;font-family:ui-monospace,monospace;font-size:13px}a{color:#0969da;text-decoration:none}a:hover{text-decoration:underline}.sz{text-align:right;color:#57606a}</style></head><body><h2>Index of ");
-    html.push_str(&escape_html(&display_dir));
+    html.push_str("</title><style>");
     html.push_str(
-        "</h2><table><thead><tr><th>Name</th><th class=\"sz\">Size</th></tr></thead><tbody>",
+        ":root{--bg:#f8fafc;--card:#ffffff;--fg:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#2563eb;--hover:#f1f5f9;--btn-bg:#f1f5f9;--btn-hover:#e2e8f0;--ok:#16a34a}\
+@media(prefers-color-scheme:dark){:root{--bg:#0b0f17;--card:#111827;--fg:#e5e7eb;--muted:#9ca3af;--border:#1f2937;--accent:#60a5fa;--hover:#1e293b;--btn-bg:#1f2937;--btn-hover:#374151;--ok:#4ade80}}\
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}\
+.wrap{max-width:960px;margin:28px auto;padding:0 16px}\
+.head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:14px}\
+.crumb{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:15px;font-weight:600;word-break:break-all}\
+.crumb a{color:var(--accent);text-decoration:none}.crumb a:hover{text-decoration:underline}\
+.crumb .sep{color:var(--muted);margin:0 4px}\
+.sub{font-size:12px;color:var(--muted)}\
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;overflow:hidden}\
+table{width:100%;border-collapse:collapse}\
+th,td{padding:9px 12px;border-bottom:1px solid var(--border);text-align:left;font-size:13px}\
+tr:last-child td{border-bottom:none}\
+tbody tr:hover{background:var(--hover)}\
+th{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}\
+.name{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}\
+.name a{color:var(--fg);text-decoration:none}.name a:hover{color:var(--accent);text-decoration:underline}\
+.dir a{color:var(--accent);font-weight:600}\
+.sz,.tm{white-space:nowrap;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}\
+.sz{text-align:right}.act{text-align:right;white-space:nowrap}\
+.btn{border:1px solid var(--border);background:var(--btn-bg);color:var(--fg);border-radius:6px;padding:3px 9px;font-size:12px;cursor:pointer;font-family:inherit}\
+.btn:hover{background:var(--btn-hover)}.btn.ok{color:var(--ok);border-color:var(--ok)}\
+.empty{padding:28px;text-align:center;color:var(--muted);font-size:13px}",
     );
+    html.push_str(
+        "</style></head><body><div class=\"wrap\"><div class=\"head\"><div class=\"crumb\">",
+    );
+    html.push_str(&breadcrumb);
+    html.push_str("</div><div class=\"sub\">Kerminal HTTP Direct · Read-Only</div></div><div class=\"card\"><table><thead><tr><th>Name</th><th class=\"sz\">Size</th><th class=\"tm\">Modified (UTC)</th><th class=\"act\">Action</th></tr></thead><tbody>");
 
     if !segments.is_empty() {
         let parent_href = if segments.len() == 1 {
@@ -380,34 +473,71 @@ fn render_directory_listing(dir: &Path, segments: &[String], is_head: bool) -> (
                 .collect();
             format!("/{}/", encoded.join("/"))
         };
-        html.push_str("<tr><td><a href=\"");
-        html.push_str(&parent_href);
-        html.push_str("\">../</a></td><td class=\"sz\">-</td></tr>");
+        html.push_str("<tr><td class=\"name dir\"><a href=\"");
+        html.push_str(&escape_html(&parent_href));
+        html.push_str("\">../</a></td><td class=\"sz\">-</td><td class=\"tm\">-</td><td class=\"act\"></td></tr>");
     }
 
-    for (is_dir, name, size) in rows {
-        let encoded_name = percent_encode_segment(&name);
-        let href = if is_dir {
-            format!("{base_href}{encoded_name}/")
-        } else {
-            format!("{base_href}{encoded_name}")
-        };
-        let label = if is_dir { format!("{name}/") } else { name };
-        let size_str = if is_dir {
-            "-".to_owned()
-        } else {
-            format_bytes(size)
-        };
-        html.push_str("<tr><td><a href=\"");
-        html.push_str(&href);
-        html.push_str("\">");
-        html.push_str(&escape_html(&label));
-        html.push_str("</a></td><td class=\"sz\">");
-        html.push_str(&escape_html(&size_str));
-        html.push_str("</td></tr>");
+    if rows.is_empty() {
+        html.push_str("<tr><td colspan=\"4\" class=\"empty\">Empty directory</td></tr>");
+    } else {
+        for row in rows {
+            let encoded_name = percent_encode_segment(&row.name);
+            let href = if row.is_dir {
+                format!("{base_href}{encoded_name}/")
+            } else {
+                format!("{base_href}{encoded_name}")
+            };
+            let label = if row.is_dir {
+                format!("{}/", row.name)
+            } else {
+                row.name
+            };
+            let size_str = if row.is_dir {
+                "-".to_owned()
+            } else {
+                format_bytes(row.size)
+            };
+            let mtime_str = row
+                .modified
+                .map(format_utc_datetime)
+                .unwrap_or_else(|| "-".to_owned());
+
+            html.push_str("<tr><td class=\"name");
+            if row.is_dir {
+                html.push_str(" dir");
+            }
+            html.push_str("\"><a href=\"");
+            html.push_str(&escape_html(&href));
+            html.push_str("\">");
+            html.push_str(&escape_html(&label));
+            html.push_str("</a></td><td class=\"sz\">");
+            html.push_str(&escape_html(&size_str));
+            html.push_str("</td><td class=\"tm\">");
+            html.push_str(&escape_html(&mtime_str));
+            html.push_str("</td><td class=\"act\">");
+            if !row.is_dir {
+                html.push_str("<button type=\"button\" class=\"btn\" data-href=\"");
+                html.push_str(&escape_html(&href));
+                html.push_str("\">复制 curl</button>");
+            }
+            html.push_str("</td></tr>");
+        }
     }
 
-    html.push_str("</tbody></table></body></html>");
+    html.push_str("</tbody></table></div></div><script>");
+    html.push_str(
+        "document.addEventListener('click',function(e){\
+var b=e.target.closest('button[data-href]');if(!b)return;\
+var u=new URL(b.getAttribute('data-href'),location.href).href;\
+var cmd='curl -fLO \\''+u.replace(/'/g,\"'\\\\''\")+'\\'';\
+function done(){b.textContent='已复制';b.classList.add('ok');setTimeout(function(){b.textContent='复制 curl';b.classList.remove('ok');},1400);}\
+if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(done,fallback);}else{fallback();}\
+function fallback(){var t=document.createElement('textarea');t.value=cmd;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();try{document.execCommand('copy');done();}finally{document.body.removeChild(t);}}\
+});",
+    );
+    html.push_str("</script></body></html>");
+
     let len = html.len() as u64;
     let body = if is_head {
         Body::empty()
@@ -420,6 +550,10 @@ fn render_directory_listing(dir: &Path, segments: &[String], is_head: bool) -> (
         .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        )
         .body(body)
         .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Error"));
     (resp, if is_head { 0 } else { len })
@@ -561,7 +695,7 @@ fn percent_encode_segment(segment: &str) -> String {
     out
 }
 
-/// 转义 HTML 特殊字符，防止文件名中包含脚本或标签造成 XSS。
+/// 转义 HTML 文本与属性值中的特殊字符，防止文件名包含脚本或引号造成 XSS。
 fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {

@@ -1,10 +1,13 @@
-//! Sidecar 动态文案的本地化字典（中文 / 英文）。
+//! Sidecar 动态文案的本地化字典（中文 / 英文）与轻量格式化工具。
 //! @author kongweiguang
 //!
 //! 静态文案由 `resources/l10n/*.json` 通过 `%key%` 提供；本模块只维护必须由运行时
 //! 计算的状态摘要、统计数字、错误提示与地址分组标签，并强制中英文成对定义。
 
-use std::sync::OnceLock;
+use std::{
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// 运行期检测到的界面语言，未识别时回落英文。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,13 +52,13 @@ pub enum Key {
     ActiveIpLoopback,
     GroupLan,
     GroupLocal,
-    EchoModeTcpEcho,
-    EchoModeTcpSink,
-    EchoModeUdpEcho,
-    EchoModeUdpSink,
     HttpStats,
     TftpStats,
-    EchoStats,
+    WebhookStats,
+    WebhookCopyBody,
+    WebhookCopiedBody,
+    WebhookEmptyBody,
+    SpeedtestStats,
     LogCountCaption,
     ErrorRootMissing,
     ErrorRootNotDirectory,
@@ -64,7 +67,7 @@ pub enum Key {
     ErrorAddressInvalid,
     ErrorAddressNotLocal,
     ErrorPortInvalid,
-    ErrorProtocolInvalid,
+    ErrorStatusCodeInvalid,
     ErrorServiceInvalid,
     ErrorBindFailed,
     ErrorTftpPort69Permission,
@@ -87,10 +90,6 @@ impl Key {
             Self::ActiveIpLoopback => ("仅本机", "This device only"),
             Self::GroupLan => ("局域网", "LAN"),
             Self::GroupLocal => ("本机", "Local"),
-            Self::EchoModeTcpEcho => ("TCP 回显", "TCP Echo"),
-            Self::EchoModeTcpSink => ("TCP 丢弃", "TCP Sink"),
-            Self::EchoModeUdpEcho => ("UDP 回显", "UDP Echo"),
-            Self::EchoModeUdpSink => ("UDP 丢弃", "UDP Sink"),
             Self::HttpStats => (
                 "请求 {req} 次 · 已发送 {bytes}",
                 "{req} requests · {bytes} sent",
@@ -99,9 +98,16 @@ impl Key {
                 "读取 {rrq} · 写入 {wrq} · 发送 {tx} · 接收 {rx}",
                 "RRQ {rrq} · WRQ {wrq} · TX {tx} · RX {rx}",
             ),
-            Self::EchoStats => (
-                "连接/报文 {packets} · 接收 {rx} · 回发 {tx}",
-                "Packets {packets} · RX {rx} · TX {tx}",
+            Self::WebhookStats => (
+                "已捕获 {req} 条 · 共接收 {bytes}",
+                "{req} captured · {bytes} received",
+            ),
+            Self::WebhookCopyBody => ("复制 Body", "Copy Body"),
+            Self::WebhookCopiedBody => ("已复制", "Copied"),
+            Self::WebhookEmptyBody => ("（空请求体）", "(empty body)"),
+            Self::SpeedtestStats => (
+                "已完成 {tests} 次 · 累计传输 {bytes}",
+                "{tests} tests · {bytes} transferred",
             ),
             Self::LogCountCaption => ("保留最近 {n} 条", "Showing latest {n}"),
             Self::ErrorRootMissing => ("请选择根目录", "Choose a root directory"),
@@ -125,7 +131,10 @@ impl Key {
                 "端口必须是 0 到 65535 的整数",
                 "Port must be an integer between 0 and 65535",
             ),
-            Self::ErrorProtocolInvalid => ("协议只支持 tcp 或 udp", "Protocol must be tcp or udp"),
+            Self::ErrorStatusCodeInvalid => (
+                "默认响应状态码仅支持 200、201 或 204",
+                "Default response status code must be 200, 201, or 204",
+            ),
             Self::ErrorServiceInvalid => ("不支持的服务类型", "Unsupported service kind"),
             Self::ErrorBindFailed => (
                 "无法绑定该地址与端口（可能已被占用）",
@@ -165,4 +174,46 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", value / GB)
     }
+}
+
+/// 将 `SystemTime` 格式化为简洁 UTC 日期时间（`YYYY-MM-DD HH:MM`），不引入额外日期依赖。
+pub fn format_utc_datetime(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// 将 `SystemTime` 格式化为 `HH:MM:SS UTC`，供 Webhook 捕获时间展示。
+pub fn format_utc_hms(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    format!("{hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Howard Hinnant 无依赖公历换算算法：由 Unix 纪元（1970-01-01）起算的天数求 `(年, 月, 日)`。
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
 }

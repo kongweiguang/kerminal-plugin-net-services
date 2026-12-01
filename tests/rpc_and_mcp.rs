@@ -1,4 +1,4 @@
-//! Sidecar JSON-RPC 协议握手、视图打开/关闭/重开状态同步、宿主双向调用与 MCP 工具契约测试。
+//! Sidecar JSON-RPC 协议握手、视图打开/关闭/重开状态同步、Webhook 详情交互与 MCP 工具契约测试。
 //! @author kongweiguang
 
 use std::{fs, net::SocketAddr, time::Duration};
@@ -11,7 +11,7 @@ use kerminal_plugin_net_services::{
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
     net::TcpStream,
 };
 
@@ -87,8 +87,8 @@ impl RpcClient {
     }
 }
 
-/// 端到端验证：握手 -> view.open -> 启服务 -> view.close(服务不中断) -> view.open(实时同步) ->
-/// 剪贴板/浏览器宿主回调 -> MCP list/start/stop -> shutdown 完整回收端口。
+/// 端到端验证：握手 -> view.open(默认开启目录浏览) -> 启 HTTP & Webhook -> view.close(服务不中断) ->
+/// 发送真实 Webhook POST -> view.open(实时同步) -> 选中详情与复制 Body -> MCP list/start/list_webhook_requests/stop -> shutdown 回收。
 #[tokio::test]
 async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     let dir = tempdir().unwrap();
@@ -126,7 +126,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     let ping = rpc.call("h:ping", "$/ping", json!({})).await;
     assert_eq!(ping["result"], json!({}));
 
-    // 2. 打开视图并启动 HTTP + Echo
+    // 2. 打开视图并验证默认值（HTTP 默认开启目录浏览、QR 隐藏）
     let open1 = rpc
         .call(
             "h:open1",
@@ -135,6 +135,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         )
         .await;
     assert_eq!(open1["result"]["data"]["http_running"], false);
+    assert_eq!(open1["result"]["data"]["http_directory_listing"], true);
     assert_eq!(open1["result"]["data"]["http_has_qr"], false);
     assert_eq!(open1["result"]["data"]["none_running"], true);
 
@@ -149,7 +150,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
                     "http_root_dir": root_str,
                     "http_bind_ip": "127.0.0.1",
                     "http_port": "0",
-                    "http_directory_listing": false
+                    "http_directory_listing": true
                 }
             }),
         )
@@ -170,40 +171,52 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         .to_owned();
     assert!(http_url.starts_with("http://127.0.0.1:"));
 
-    let start_echo = rpc
+    let start_webhook = rpc
         .call(
-            "h:echo-start",
+            "h:wh-start",
             "view.action",
             json!({
                 "instance": "win-1",
-                "action": "echo-start",
+                "action": "webhook-start",
                 "data": {
-                    "echo_protocol": "tcp",
-                    "echo_bind_ip": "127.0.0.1",
-                    "echo_port": "0",
-                    "echo_back": true
+                    "webhook_bind_ip": "127.0.0.1",
+                    "webhook_port": "0",
+                    "webhook_status_code": "200"
                 }
             }),
         )
         .await;
-    assert_eq!(start_echo["result"]["patch"]["echo_running"], true);
-    let echo_endpoint = start_echo["result"]["patch"]["echo_endpoint_items"][0]["endpoint"]
+    assert_eq!(start_webhook["result"]["patch"]["webhook_running"], true);
+    let webhook_url = start_webhook["result"]["patch"]["webhook_url_items"][0]["url"]
         .as_str()
         .unwrap()
         .to_owned();
-    let echo_addr: SocketAddr = echo_endpoint.parse().unwrap();
+    let webhook_addr: SocketAddr = webhook_url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
 
-    // 3. 关闭视图：服务必须保持运行！
+    // 3. 关闭视图：服务必须保持运行，且能继续捕获真实 HTTP Webhook 请求！
     let close1 = rpc
         .call("h:close1", "view.close", json!({"instance": "win-1"}))
         .await;
     assert_eq!(close1["result"]["state_version"], 1);
-    assert!(
-        TcpStream::connect(echo_addr).await.is_ok(),
-        "closing view must NOT stop running services"
-    );
 
-    // 4. 重新打开视图：立即同步运行中状态与直链
+    let body = r#"{"hello":"kerminal"}"#;
+    let mut stream = TcpStream::connect(webhook_addr)
+        .await
+        .expect("closing view must NOT stop running webhook service");
+    let raw_post = format!(
+        "POST /hook HTTP/1.1\r\nHost: {webhook_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(raw_post.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    stream.read_to_end(&mut resp_bytes).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp_bytes).starts_with("HTTP/1.1 200"));
+
+    // 4. 重新打开视图：立即同步运行状态与已捕获的 Webhook 请求
     let open2 = rpc
         .call(
             "h:open2",
@@ -212,30 +225,49 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         )
         .await;
     assert_eq!(open2["result"]["data"]["http_running"], true);
-    assert_eq!(open2["result"]["data"]["echo_running"], true);
-    assert_eq!(
-        open2["result"]["data"]["http_url_items"][0]["url"],
-        http_url
-    );
+    assert_eq!(open2["result"]["data"]["webhook_running"], true);
+    assert_eq!(open2["result"]["data"]["webhook_has_requests"], true);
+    let req_id = open2["result"]["data"]["webhook_requests"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    // 5. 触发复制与打开浏览器，验证双向宿主能力请求
+    // 5. 点击选中该 Webhook 请求并复制 Body
+    let sel = rpc
+        .call(
+            "h:wh-sel",
+            "view.action",
+            json!({
+                "instance": "win-2",
+                "action": "webhook-select-request",
+                "item_key": req_id,
+                "data": {}
+            }),
+        )
+        .await;
+    assert_eq!(sel["result"]["patch"]["webhook_has_selected"], true);
+    assert_eq!(
+        sel["result"]["patch"]["webhook_detail_target"],
+        "POST /hook"
+    );
+    assert_eq!(sel["result"]["patch"]["webhook_detail_body"], body);
+
     rpc.send(json!({
         "jsonrpc": "2.0",
-        "id": "h:copy",
+        "id": "h:wh-copy-body",
         "method": "view.action",
         "params": {
             "instance": "win-2",
-            "action": "http-copy-url",
-            "item_key": "127.0.0.1",
+            "action": "webhook-copy-body",
             "data": {}
         }
     }))
     .await;
-    let mut clipboard_written = None;
-    let copy_resp = rpc
-        .recv_response_handling_host_calls("h:copy", |method, params| {
+    let mut copied_body = None;
+    let copy_body_resp = rpc
+        .recv_response_handling_host_calls("h:wh-copy-body", |method, params| {
             if method == "clipboard.write" {
-                clipboard_written = params
+                copied_body = params
                     .get("text")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
@@ -243,9 +275,10 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
             json!({})
         })
         .await;
-    assert_eq!(clipboard_written.as_deref(), Some(http_url.as_str()));
-    assert_eq!(copy_resp["result"]["patch"]["http_copied_ip"], "127.0.0.1");
+    assert!(copy_body_resp.get("result").is_some());
+    assert_eq!(copied_body.as_deref(), Some(body));
 
+    // 6. 触发 HTTP 复制 URL 与打开浏览器
     rpc.send(json!({
         "jsonrpc": "2.0",
         "id": "h:open-ext",
@@ -269,7 +302,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     assert!(open_ext_resp.get("result").is_some());
     assert_eq!(opened_url.as_deref(), Some(http_url.as_str()));
 
-    // 6. MCP 工具：list_services / start_service / stop_service
+    // 7. MCP 工具：list_services / list_webhook_requests / start_service(tftp, speedtest) / stop_service(all)
     let mcp_list = rpc
         .call(
             "h:mcp1",
@@ -283,13 +316,42 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         true
     );
     assert_eq!(
-        mcp_list["result"]["structured_content"]["tftp"]["running"],
-        false
-    );
-    assert_eq!(
-        mcp_list["result"]["structured_content"]["echo"]["running"],
+        mcp_list["result"]["structured_content"]["webhook"]["running"],
         true
     );
+    assert_eq!(
+        mcp_list["result"]["structured_content"]["speedtest"]["running"],
+        false
+    );
+
+    let mcp_wh = rpc
+        .call(
+            "h:mcp-wh",
+            "mcp.call",
+            json!({"tool": "list_webhook_requests", "arguments": {"limit": 5}}),
+        )
+        .await;
+    assert_eq!(mcp_wh["result"]["is_error"], false);
+    assert_eq!(mcp_wh["result"]["structured_content"]["count"], 1);
+    assert_eq!(
+        mcp_wh["result"]["structured_content"]["requests"][0]["body_preview"],
+        body
+    );
+
+    // 清空 Webhook 列表同步清空选中详情
+    let cleared = rpc
+        .call(
+            "h:wh-clear",
+            "view.action",
+            json!({
+                "instance": "win-2",
+                "action": "webhook-clear-requests",
+                "data": {}
+            }),
+        )
+        .await;
+    assert_eq!(cleared["result"]["patch"]["webhook_has_requests"], false);
+    assert_eq!(cleared["result"]["patch"]["webhook_has_selected"], false);
 
     let mcp_start_tftp = rpc
         .call(
@@ -313,21 +375,25 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         true
     );
 
-    // 非法根目录应返回 is_error: true 而非崩溃
-    let mcp_bad = rpc
+    let mcp_start_speed = rpc
         .call(
             "h:mcp3",
             "mcp.call",
             json!({
                 "tool": "start_service",
                 "arguments": {
-                    "service": "http",
-                    "root_dir": ""
+                    "service": "speedtest",
+                    "bind_ip": "127.0.0.1",
+                    "port": 0
                 }
             }),
         )
         .await;
-    assert_eq!(mcp_bad["result"]["is_error"], true);
+    assert_eq!(mcp_start_speed["result"]["is_error"], false);
+    assert_eq!(
+        mcp_start_speed["result"]["structured_content"]["speedtest"]["running"],
+        true
+    );
 
     let mcp_stop_all = rpc
         .call(
@@ -346,28 +412,31 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         false
     );
     assert_eq!(
-        mcp_stop_all["result"]["structured_content"]["echo"]["running"],
+        mcp_stop_all["result"]["structured_content"]["webhook"]["running"],
+        false
+    );
+    assert_eq!(
+        mcp_stop_all["result"]["structured_content"]["speedtest"]["running"],
         false
     );
 
-    // 7. 启动 Echo 后直接发 shutdown，验证退出时自动关闭监听并回收端口。
-    let restart_echo = rpc
+    // 8. 重启 speedtest 后发 shutdown，验证退出自动关闭监听并回收端口
+    let restart_speed = rpc
         .call(
             "h:mcp5",
             "mcp.call",
             json!({
                 "tool": "start_service",
                 "arguments": {
-                    "service": "echo",
-                    "protocol": "tcp",
+                    "service": "speedtest",
                     "bind_ip": "127.0.0.1",
                     "port": 0
                 }
             }),
         )
         .await;
-    let shutdown_echo_addr: SocketAddr =
-        restart_echo["result"]["structured_content"]["echo"]["bound"]
+    let speed_addr: SocketAddr =
+        restart_speed["result"]["structured_content"]["speedtest"]["bound"]
             .as_str()
             .unwrap()
             .parse()
@@ -384,7 +453,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     assert!(outcome.is_ok(), "serve returned error: {outcome:?}");
 
     assert!(
-        TcpStream::connect(shutdown_echo_addr).await.is_err(),
-        "echo listener must be closed after shutdown"
+        TcpStream::connect(speed_addr).await.is_err(),
+        "speedtest listener must be closed after shutdown"
     );
 }

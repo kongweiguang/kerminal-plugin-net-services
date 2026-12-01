@@ -2,12 +2,12 @@
   "schema": 1,
   "id": "kongweiguang.net-services",
   "name": {
-    "zh-CN": "本地网络微服",
+    "zh-CN": "本地网络服务",
     "en": "Local Net Services"
   },
   "description": {
-    "zh-CN": "内置静态 HTTP 直链、RFC 1350 TFTP 与 TCP/UDP Echo 调试微服，适合固件烧录、内网拉取与连通性排查。",
-    "en": "Built-in read-only HTTP direct server, RFC 1350 TFTP server, and TCP/UDP Echo & Sink services for firmware flashing and network debugging."
+    "zh-CN": "内置 HTTP 直链与静态预览、TFTP 固件传输、Webhook 请求抓包与内网带宽测速四项高频本地运维服务。",
+    "en": "Built-in HTTP direct file & static preview, RFC 1350 TFTP firmware server, Webhook request inspector, and LAN bandwidth speedtest."
   },
   "version": "0.1.0",
   "api": ">=1.1.0 <2.0.0",
@@ -61,7 +61,7 @@
           "properties": {
             "service": {
               "type": "string",
-              "enum": ["http", "tftp", "echo"],
+              "enum": ["http", "tftp", "webhook", "speedtest"],
               "description": "Service kind to start"
             },
             "root_dir": {
@@ -78,22 +78,18 @@
               "maximum": 65535,
               "description": "Listen port (0 for automatic ephemeral port)"
             },
+            "directory_listing": {
+              "type": "boolean",
+              "description": "Enable read-only HTML directory listing for HTTP (default true)"
+            },
             "allow_write": {
               "type": "boolean",
               "description": "Allow TFTP WRQ uploads without overwriting existing files (default false)"
             },
-            "directory_listing": {
-              "type": "boolean",
-              "description": "Enable read-only HTML directory listing for HTTP (default false)"
-            },
-            "protocol": {
-              "type": "string",
-              "enum": ["tcp", "udp"],
-              "description": "Transport protocol for echo service (default tcp)"
-            },
-            "echo_back": {
-              "type": "boolean",
-              "description": "Echo received payload back to sender when true, or act as silent sink when false (default true)"
+            "status_code": {
+              "type": "integer",
+              "enum": [200, 201, 204],
+              "description": "Default HTTP response status code for webhook catcher (default 200)"
             }
           },
           "required": ["service"],
@@ -108,11 +104,27 @@
           "properties": {
             "service": {
               "type": "string",
-              "enum": ["http", "tftp", "echo", "all"],
+              "enum": ["http", "tftp", "webhook", "speedtest", "all"],
               "description": "Service kind to stop, or all"
             }
           },
           "required": ["service"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_webhook_requests",
+        "description": "%mcp.list_webhook_requests.description%",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "description": "Maximum number of recent webhook requests to return (default 20)"
+            }
+          },
           "additionalProperties": false
         }
       }
