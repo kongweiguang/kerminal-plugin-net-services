@@ -126,7 +126,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     let ping = rpc.call("h:ping", "$/ping", json!({})).await;
     assert_eq!(ping["result"], json!({}));
 
-    // 2. 打开视图并验证默认值（HTTP 默认开启目录浏览、QR 隐藏）
+    // 2. 打开视图并验证默认值（目录自动预填、HTTP 默认开启目录浏览、QR 隐藏）
     let open1 = rpc
         .call(
             "h:open1",
@@ -138,6 +138,24 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
     assert_eq!(open1["result"]["data"]["http_directory_listing"], true);
     assert_eq!(open1["result"]["data"]["http_has_qr"], false);
     assert_eq!(open1["result"]["data"]["none_running"], true);
+    assert!(
+        !open1["result"]["data"]["http_root_dir"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !open1["result"]["data"]["ftp_root_dir"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !open1["result"]["data"]["tftp_root_dir"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
 
     let start_http = rpc
         .call(
@@ -352,6 +370,84 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         .await;
     assert_eq!(cleared["result"]["patch"]["webhook_has_requests"], false);
     assert_eq!(cleared["result"]["patch"]["webhook_has_selected"], false);
+
+    let mcp_start_ftp = rpc
+        .call(
+            "h:mcp-ftp",
+            "mcp.call",
+            json!({
+                "tool": "start_service",
+                "arguments": {
+                    "service": "ftp",
+                    "root_dir": root_str,
+                    "bind_ip": "127.0.0.1",
+                    "port": 0,
+                    "anonymous": false,
+                    "username": "kerminal",
+                    "allow_write": false
+                }
+            }),
+        )
+        .await;
+    assert_eq!(mcp_start_ftp["result"]["is_error"], false);
+    assert_eq!(
+        mcp_start_ftp["result"]["structured_content"]["ftp"]["running"],
+        true
+    );
+    assert!(
+        mcp_start_ftp["result"]["structured_content"]["ftp"]
+            .get("password")
+            .is_none(),
+        "MCP list/start snapshot must not expose plaintext FTP password"
+    );
+
+    // 验证 view.snapshot 同样不包含 FTP 明文口令
+    let snap = rpc.call("h:snap", "view.snapshot", json!({})).await;
+    assert!(snap["result"]["state"].get("ftp_password").is_none());
+
+    // 验证顶部「全部停止」按钮动作一次性停止全部运行中的服务
+    let stop_all_ui = rpc
+        .call(
+            "h:stop-all",
+            "view.action",
+            json!({
+                "instance": "win-2",
+                "action": "stop-all",
+                "data": {}
+            }),
+        )
+        .await;
+    assert_eq!(stop_all_ui["result"]["patch"]["any_running"], false);
+    assert_eq!(stop_all_ui["result"]["patch"]["none_running"], true);
+    assert_eq!(stop_all_ui["result"]["patch"]["http_running"], false);
+    assert_eq!(stop_all_ui["result"]["patch"]["ftp_running"], false);
+    assert_eq!(stop_all_ui["result"]["patch"]["webhook_running"], false);
+
+    // 验证总览页一键启动（ftp-quick-start）后由 MCP stop_service(all) 回收
+    let quick_ftp = rpc
+        .call(
+            "h:quick-ftp",
+            "view.action",
+            json!({
+                "instance": "win-2",
+                "action": "ftp-quick-start",
+                "data": {}
+            }),
+        )
+        .await;
+    assert_eq!(quick_ftp["result"]["patch"]["ftp_running"], true);
+    assert!(
+        quick_ftp["result"]["patch"]["ftp_port_badge"]
+            .as_str()
+            .unwrap()
+            .starts_with(':')
+    );
+    assert!(
+        quick_ftp["result"]["patch"]["ftp_primary_entry"]
+            .as_str()
+            .unwrap()
+            .starts_with("ftp://")
+    );
 
     let mcp_start_tftp = rpc
         .call(

@@ -15,6 +15,8 @@
     "http_running": false,
     "http_stopped": true,
     "http_busy": false,
+    "http_port_badge": "",
+    "http_primary_entry": "",
     "http_url_items": [],
     "http_active_ip": "",
     "http_copied_ip": "",
@@ -26,6 +28,33 @@
     "http_has_logs": false,
     "http_log_caption": "",
     "http_copied_log": "",
+    "ftp_root_dir": "",
+    "ftp_shared_root": "",
+    "ftp_bind_ip": "",
+    "ftp_port": "2121",
+    "ftp_allow_write": false,
+    "ftp_anonymous": true,
+    "ftp_username": "kerminal",
+    "ftp_password": "",
+    "ftp_running": false,
+    "ftp_stopped": true,
+    "ftp_busy": false,
+    "ftp_port_badge": "",
+    "ftp_primary_entry": "",
+    "ftp_running_ro": false,
+    "ftp_running_rw": false,
+    "ftp_running_anon": false,
+    "ftp_running_auth": false,
+    "ftp_url_items": [],
+    "ftp_active_ip": "",
+    "ftp_copied_ip": "",
+    "ftp_credentials": "",
+    "ftp_curl_cmd": "",
+    "ftp_stats": "",
+    "ftp_logs": [],
+    "ftp_has_logs": false,
+    "ftp_log_caption": "",
+    "ftp_copied_log": "",
     "tftp_root_dir": "",
     "tftp_shared_root": "",
     "tftp_bind_ip": "",
@@ -36,6 +65,8 @@
     "tftp_running_ro": false,
     "tftp_running_rw": false,
     "tftp_busy": false,
+    "tftp_port_badge": "",
+    "tftp_primary_entry": "",
     "tftp_endpoint_items": [],
     "tftp_active_ip": "",
     "tftp_copied_ip": "",
@@ -51,6 +82,8 @@
     "webhook_running": false,
     "webhook_stopped": true,
     "webhook_busy": false,
+    "webhook_port_badge": "",
+    "webhook_primary_entry": "",
     "webhook_status_badge": "",
     "webhook_url_items": [],
     "webhook_active_ip": "",
@@ -73,6 +106,8 @@
     "speedtest_running": false,
     "speedtest_stopped": true,
     "speedtest_busy": false,
+    "speedtest_port_badge": "",
+    "speedtest_primary_entry": "",
     "speedtest_url_items": [],
     "speedtest_active_ip": "",
     "speedtest_copied_ip": "",
@@ -113,6 +148,14 @@
               "text": "%status.idle%",
               "tone": "muted",
               "visible": "$none_running"
+            },
+            {
+              "type": "button",
+              "action": "stop-all",
+              "label": "%action.stop_all%",
+              "icon": "circle-stop",
+              "variant": "ghost",
+              "visible": "$any_running"
             }
           ]
         },
@@ -126,6 +169,372 @@
         {
           "type": "tabs",
           "tabs": [
+            {
+              "id": "overview",
+              "title": "%tab.overview%",
+              "content": {
+                "type": "stack",
+                "gap": "sm",
+                "children": [
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.overview%",
+                    "tone": "muted"
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "header",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "text",
+                                "appearance": "label",
+                                "text": "%overview.title.http%"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "$http_port_badge",
+                                "tone": "success",
+                                "visible": "$http_running"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "%status.stopped%",
+                                "tone": "muted",
+                                "visible": "$http_stopped"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "action": "http-quick-start",
+                            "label": "%action.start%",
+                            "icon": "play",
+                            "variant": "primary",
+                            "busy": "$http_busy",
+                            "visible": "$http_stopped"
+                          },
+                          {
+                            "type": "button",
+                            "action": "http-stop",
+                            "label": "%action.stop%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$http_busy",
+                            "visible": "$http_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "text": "%overview.desc.http%",
+                        "tone": "muted"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.entry%",
+                        "value": "$http_primary_entry",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$http_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "header",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "text",
+                                "appearance": "label",
+                                "text": "%overview.title.ftp%"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "$ftp_port_badge",
+                                "tone": "success",
+                                "visible": "$ftp_running"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "%status.stopped%",
+                                "tone": "muted",
+                                "visible": "$ftp_stopped"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "action": "ftp-quick-start",
+                            "label": "%action.start%",
+                            "icon": "play",
+                            "variant": "primary",
+                            "busy": "$ftp_busy",
+                            "visible": "$ftp_stopped"
+                          },
+                          {
+                            "type": "button",
+                            "action": "ftp-stop",
+                            "label": "%action.stop%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$ftp_busy",
+                            "visible": "$ftp_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "text": "%overview.desc.ftp%",
+                        "tone": "muted"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.entry%",
+                        "value": "$ftp_primary_entry",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$ftp_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "header",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "text",
+                                "appearance": "label",
+                                "text": "%overview.title.tftp%"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "$tftp_port_badge",
+                                "tone": "success",
+                                "visible": "$tftp_running"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "%status.stopped%",
+                                "tone": "muted",
+                                "visible": "$tftp_stopped"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "action": "tftp-quick-start",
+                            "label": "%action.start%",
+                            "icon": "play",
+                            "variant": "primary",
+                            "busy": "$tftp_busy",
+                            "visible": "$tftp_stopped"
+                          },
+                          {
+                            "type": "button",
+                            "action": "tftp-stop",
+                            "label": "%action.stop%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$tftp_busy",
+                            "visible": "$tftp_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "text": "%overview.desc.tftp%",
+                        "tone": "muted"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.entry%",
+                        "value": "$tftp_primary_entry",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$tftp_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "header",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "text",
+                                "appearance": "label",
+                                "text": "%overview.title.webhook%"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "$webhook_port_badge",
+                                "tone": "success",
+                                "visible": "$webhook_running"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "%status.stopped%",
+                                "tone": "muted",
+                                "visible": "$webhook_stopped"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "action": "webhook-quick-start",
+                            "label": "%action.start%",
+                            "icon": "play",
+                            "variant": "primary",
+                            "busy": "$webhook_busy",
+                            "visible": "$webhook_stopped"
+                          },
+                          {
+                            "type": "button",
+                            "action": "webhook-stop",
+                            "label": "%action.stop%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$webhook_busy",
+                            "visible": "$webhook_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "text": "%overview.desc.webhook%",
+                        "tone": "muted"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.entry%",
+                        "value": "$webhook_primary_entry",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$webhook_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "header",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "row",
+                            "gap": "sm",
+                            "children": [
+                              {
+                                "type": "text",
+                                "appearance": "label",
+                                "text": "%overview.title.speedtest%"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "$speedtest_port_badge",
+                                "tone": "success",
+                                "visible": "$speedtest_running"
+                              },
+                              {
+                                "type": "badge",
+                                "text": "%status.stopped%",
+                                "tone": "muted",
+                                "visible": "$speedtest_stopped"
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "action": "speedtest-quick-start",
+                            "label": "%action.start%",
+                            "icon": "play",
+                            "variant": "primary",
+                            "busy": "$speedtest_busy",
+                            "visible": "$speedtest_stopped"
+                          },
+                          {
+                            "type": "button",
+                            "action": "speedtest-stop",
+                            "label": "%action.stop%",
+                            "icon": "circle-stop",
+                            "variant": "secondary",
+                            "busy": "$speedtest_busy",
+                            "visible": "$speedtest_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "caption",
+                        "text": "%overview.desc.speedtest%",
+                        "tone": "muted"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.entry%",
+                        "value": "$speedtest_primary_entry",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$speedtest_running"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
             {
               "id": "http",
               "title": "%tab.http%",
@@ -323,6 +732,239 @@
                         "appearance": "flat-copy-list",
                         "row_action": "http-copy-log",
                         "copied_binding": "$http_copied_log"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "ftp",
+              "title": "%tab.ftp%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "text",
+                    "appearance": "caption",
+                    "text": "%desc.ftp%",
+                    "tone": "muted"
+                  },
+                  {
+                    "type": "row",
+                    "appearance": "header",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "badge",
+                            "text": "%status.running%",
+                            "tone": "success",
+                            "visible": "$ftp_running"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%status.stopped%",
+                            "tone": "muted",
+                            "visible": "$ftp_stopped"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.read_only%",
+                            "tone": "default",
+                            "visible": "$ftp_running_ro"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.read_write%",
+                            "tone": "warning",
+                            "visible": "$ftp_running_rw"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.anonymous%",
+                            "tone": "default",
+                            "visible": "$ftp_running_anon"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.auth%",
+                            "tone": "default",
+                            "visible": "$ftp_running_auth"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "action": "ftp-start",
+                        "requires_text": "$ftp_root_dir",
+                        "label": "%action.start%",
+                        "icon": "play",
+                        "variant": "primary",
+                        "busy": "$ftp_busy",
+                        "visible": "$ftp_stopped"
+                      },
+                      {
+                        "type": "button",
+                        "action": "ftp-stop",
+                        "label": "%action.stop%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$ftp_busy",
+                        "visible": "$ftp_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$ftp_stopped",
+                    "children": [
+                      {
+                        "type": "path",
+                        "bind": "ftp_root_dir",
+                        "label": "%field.root_dir%",
+                        "mode": "directory"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "ftp_bind_ip",
+                        "label": "%field.bind_ip%",
+                        "placeholder": "%placeholder.bind_ip%",
+                        "select_options": "$bind_ip_options"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "ftp_port",
+                        "label": "%field.port%",
+                        "placeholder": "%placeholder.ftp_port%"
+                      },
+                      {
+                        "type": "switch",
+                        "bind": "ftp_anonymous",
+                        "label": "%field.ftp_anonymous%"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "ftp_username",
+                        "label": "%field.ftp_username%"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "ftp_password",
+                        "label": "%field.ftp_password%",
+                        "placeholder": "%placeholder.ftp_password%"
+                      },
+                      {
+                        "type": "switch",
+                        "bind": "ftp_allow_write",
+                        "label": "%field.ftp_allow_write%"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$ftp_running",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.root_dir%",
+                        "value": "$ftp_shared_root",
+                        "monospace": true
+                      },
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.urls%"
+                          },
+                          {
+                            "id": "ftp-urls",
+                            "type": "list",
+                            "items": "$ftp_url_items",
+                            "key": "ip",
+                            "title": "url",
+                            "subtitle": "group",
+                            "on_activate": "ftp-select-ip",
+                            "appearance": "flat-copy-list",
+                            "row_action": "ftp-copy-url",
+                            "selected_binding": "$ftp_active_ip",
+                            "copied_binding": "$ftp_copied_ip"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.ftp_credentials%",
+                        "value": "$ftp_credentials",
+                        "copyable": true,
+                        "monospace": true,
+                        "visible": "$ftp_running_auth"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.ftp_curl_example%",
+                        "value": "$ftp_curl_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "centered-caption",
+                        "text": "$ftp_stats",
+                        "tone": "muted"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.recent_transfers%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$ftp_has_logs",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "text": "$ftp_log_caption",
+                            "tone": "muted"
+                          },
+                          {
+                            "type": "button",
+                            "action": "ftp-clear-logs",
+                            "label": "%action.clear_logs%",
+                            "icon": "trash",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "ftp-logs",
+                        "type": "list",
+                        "items": "$ftp_logs",
+                        "key": "id",
+                        "title": "summary",
+                        "subtitle": "group",
+                        "appearance": "flat-copy-list",
+                        "row_action": "ftp-copy-log",
+                        "copied_binding": "$ftp_copied_log"
                       }
                     ]
                   }

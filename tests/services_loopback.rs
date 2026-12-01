@@ -9,7 +9,8 @@ use std::{
 };
 
 use kerminal_plugin_net_services::{
-    config::TFTP_TEMP_PREFIX,
+    config::{SANDBOX_TEMP_PREFIX, TFTP_TEMP_PREFIX},
+    ftp_service::{FtpConfig, RunningFtp},
     http_service::{HttpConfig, RunningHttp},
     logs::ActivityLog,
     speedtest_service::{RunningSpeedtest, SpeedtestConfig},
@@ -18,7 +19,7 @@ use kerminal_plugin_net_services::{
 };
 use tempfile::tempdir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpStream, UdpSocket},
     sync::watch,
 };
@@ -593,4 +594,238 @@ async fn speedtest_service_loopback_down_up_and_limits() {
     assert_eq!(srv.stats().tests, 2);
 
     assert!(srv.stop(Duration::from_secs(2)).await);
+}
+
+struct FtpTestClient {
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl FtpTestClient {
+    async fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (r, w) = stream.into_split();
+        let mut client = Self {
+            reader: BufReader::new(r),
+            writer: w,
+        };
+        let banner = client.read_reply().await;
+        assert!(banner.starts_with("220 "), "unexpected banner: {banner}");
+        client
+    }
+
+    async fn read_reply(&mut self) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), self.reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        line
+    }
+
+    async fn cmd(&mut self, command: &str) -> String {
+        self.writer
+            .write_all(format!("{command}\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.writer.flush().await.unwrap();
+        self.read_reply().await
+    }
+
+    async fn enter_pasv(&mut self) -> SocketAddr {
+        let resp = self.cmd("PASV").await;
+        assert!(resp.starts_with("227 "), "PASV failed: {resp}");
+        let start = resp.find('(').unwrap() + 1;
+        let end = resp.find(')').unwrap();
+        let nums: Vec<u16> = resp[start..end]
+            .split(',')
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
+        assert_eq!(nums.len(), 6);
+        let ip = Ipv4Addr::new(nums[0] as u8, nums[1] as u8, nums[2] as u8, nums[3] as u8);
+        let port = (nums[4] << 8) | nums[5];
+        SocketAddr::new(IpAddr::V4(ip), port)
+    }
+
+    async fn enter_epsv(&mut self, host: IpAddr) -> SocketAddr {
+        let resp = self.cmd("EPSV").await;
+        assert!(resp.starts_with("229 "), "EPSV failed: {resp}");
+        let start = resp.find("(|||").unwrap() + 4;
+        let end = resp[start..].find('|').unwrap() + start;
+        let port: u16 = resp[start..end].parse().unwrap();
+        SocketAddr::new(host, port)
+    }
+}
+
+/// 验证纯 Rust RFC 959 FTP 被动模式：匿名只读、PWD/CWD/LIST/SIZE/RETR、路径穿越与隐藏文件拒绝、
+/// 非匿名随机 8 位一次性口令鉴权、STOR 上传成功且禁止覆盖已有文件、无残留隐藏临时文件。
+#[tokio::test]
+async fn ftp_service_loopback_pasv_auth_write_and_security() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("hello.txt"), b"root-file").unwrap();
+    fs::write(dir.path().join(".secret"), b"do-not-expose").unwrap();
+    fs::write(
+        dir.path().join("sub").join("nested.bin"),
+        b"nested-payload-123",
+    )
+    .unwrap();
+
+    let logs = Arc::new(Mutex::new(ActivityLog::default()));
+    let (tx, _rx) = watch::channel(0u64);
+
+    // 1. 匿名只读模式
+    let srv_ro = RunningFtp::start(
+        FtpConfig {
+            root_dir: dir.path().to_path_buf(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            allow_write: false,
+            anonymous: true,
+            username: "kerminal".to_owned(),
+            password: String::new(),
+        },
+        Arc::clone(&logs),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let ro_addr = srv_ro.bound;
+
+    let mut client = FtpTestClient::connect(ro_addr).await;
+    assert!(client.cmd("USER anonymous").await.starts_with("331 "));
+    assert!(client.cmd("PASS guest@kerminal").await.starts_with("230 "));
+    assert!(client.cmd("SYST").await.starts_with("215 "));
+    assert!(client.cmd("OPTS UTF8 ON").await.starts_with("200 "));
+    assert!(client.cmd("TYPE I").await.starts_with("200 "));
+    assert!(client.cmd("PWD").await.contains("\"/\""));
+
+    // PASV + LIST 必须列出 hello.txt 与 sub，且过滤 .secret
+    let data_addr = client.enter_pasv().await;
+    let data_task = tokio::spawn(async move {
+        let mut s = TcpStream::connect(data_addr).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8(out).unwrap()
+    });
+    assert!(client.cmd("LIST").await.starts_with("150 "));
+    let list_text = data_task.await.unwrap();
+    assert!(client.read_reply().await.starts_with("226 "));
+    assert!(list_text.contains("hello.txt"));
+    assert!(list_text.contains("sub"));
+    assert!(!list_text.contains(".secret"));
+
+    // CWD + PWD + SIZE + PASV RETR
+    assert!(client.cmd("CWD sub").await.starts_with("250 "));
+    assert!(client.cmd("PWD").await.contains("\"/sub\""));
+    assert!(client.cmd("SIZE nested.bin").await.starts_with("213 18"));
+    let retr_addr = client.enter_pasv().await;
+    let retr_task = tokio::spawn(async move {
+        let mut s = TcpStream::connect(retr_addr).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    assert!(client.cmd("RETR nested.bin").await.starts_with("150 "));
+    let downloaded = retr_task.await.unwrap();
+    assert!(client.read_reply().await.starts_with("226 "));
+    assert_eq!(downloaded, b"nested-payload-123");
+
+    // CDUP 返回根目录
+    assert!(client.cmd("CDUP").await.starts_with("250 "));
+    assert!(client.cmd("PWD").await.contains("\"/\""));
+
+    // 路径穿越、隐藏文件与只读模式 STOR 均须拒绝
+    assert!(client.cmd("CWD ../../").await.starts_with("550 "));
+    assert!(client.cmd("RETR ../outside.txt").await.starts_with("550 "));
+    assert!(client.cmd("RETR .secret").await.starts_with("550 "));
+    assert!(client.cmd("STOR blocked.bin").await.starts_with("550 "));
+    assert!(client.cmd("QUIT").await.starts_with("221 "));
+    assert_eq!(srv_ro.stats().retr_count, 1);
+    assert!(srv_ro.stop(Duration::from_secs(2)).await);
+
+    // 2. 非匿名自动口令 + 允许上传模式
+    let srv_rw = RunningFtp::start(
+        FtpConfig {
+            root_dir: dir.path().to_path_buf(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            allow_write: true,
+            anonymous: false,
+            username: "kerminal".to_owned(),
+            password: String::new(),
+        },
+        logs,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(srv_rw.password.len(), 8);
+    assert!(srv_rw.password.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let rw_addr = srv_rw.bound;
+
+    let mut auth_client = FtpTestClient::connect(rw_addr).await;
+    assert!(auth_client.cmd("USER kerminal").await.starts_with("331 "));
+    assert!(auth_client.cmd("PASS wrong-pwd").await.starts_with("530 "));
+    assert!(auth_client.cmd("PWD").await.starts_with("530 "));
+
+    assert!(auth_client.cmd("USER kerminal").await.starts_with("331 "));
+    assert!(
+        auth_client
+            .cmd(&format!("PASS {}", srv_rw.password))
+            .await
+            .starts_with("230 ")
+    );
+
+    // EPSV + STOR 正常上传新文件
+    let stor_addr = auth_client
+        .enter_epsv(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await;
+    let payload = b"ftp-uploaded-firmware-bytes".to_vec();
+    let payload_send = payload.clone();
+    let stor_task = tokio::spawn(async move {
+        let mut s = TcpStream::connect(stor_addr).await.unwrap();
+        s.write_all(&payload_send).await.unwrap();
+        s.shutdown().await.unwrap();
+    });
+    assert!(
+        auth_client
+            .cmd("STOR uploaded.bin")
+            .await
+            .starts_with("150 ")
+    );
+    stor_task.await.unwrap();
+    assert!(auth_client.read_reply().await.starts_with("226 "));
+    assert_eq!(fs::read(dir.path().join("uploaded.bin")).unwrap(), payload);
+
+    // 尝试覆盖已有 uploaded.bin 必须返回 553 且原内容不变
+    let _ = auth_client
+        .enter_epsv(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await;
+    assert!(
+        auth_client
+            .cmd("STOR uploaded.bin")
+            .await
+            .starts_with("553 ")
+    );
+    assert_eq!(fs::read(dir.path().join("uploaded.bin")).unwrap(), payload);
+
+    // 尝试路径穿越上传必须返回 550
+    assert!(
+        auth_client
+            .cmd("STOR ../evil.bin")
+            .await
+            .starts_with("550 ")
+    );
+    assert!(auth_client.cmd("QUIT").await.starts_with("221 "));
+    assert_eq!(srv_rw.stats().stor_count, 1);
+    assert!(srv_rw.stop(Duration::from_secs(2)).await);
+
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(SANDBOX_TEMP_PREFIX),
+            "leftover temp file found: {name}"
+        );
+    }
 }

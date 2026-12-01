@@ -20,12 +20,26 @@ pub const WILDCARD_IPV4: &str = "0.0.0.0";
 /// IPv4 回环监听地址文本。
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 
-/// HTTP / TFTP / 测速最近活动日志保留上限（平铺列表单次最多渲染 64 项，取 30 兼顾可读与帧体积）。
+/// HTTP / FTP / TFTP / 测速最近活动日志保留上限（平铺列表单次最多渲染 64 项，取 30 兼顾可读与帧体积）。
 pub const MAX_LOG_ENTRIES: usize = 30;
 /// 后台向已打开面板广播状态/统计补丁的节流间隔，避免高并发流量打满 NDJSON 通道。
 pub const BROADCAST_THROTTLE: Duration = Duration::from_millis(200);
 /// 停止单个服务或进程退出回收全部服务的有界截止时间。
 pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 共享路径沙箱写入阶段使用的隐藏临时文件前缀（以 `.` 开头，读路径天然不可见）。
+pub const SANDBOX_TEMP_PREFIX: &str = ".kerminal-net-services-tmp-";
+/// 兼容保留别名，与共享临时文件前缀同源。
+pub const TFTP_TEMP_PREFIX: &str = SANDBOX_TEMP_PREFIX;
+
+/// FTP 默认端口（非特权端口免管理员权限）、默认用户名、并发与写入上限。
+pub const DEFAULT_FTP_PORT_TEXT: &str = "2121";
+pub const DEFAULT_FTP_USERNAME: &str = "kerminal";
+pub const MAX_FTP_CONNS: usize = 8;
+pub const FTP_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+pub const FTP_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_FTP_WRITE_BYTES: u64 = 256 * 1024 * 1024;
+pub const FTP_MAX_CMD_LINE_BYTES: usize = 4096;
 
 /// TFTP 默认端口（UI 草稿默认建议 6969 以免无特权绑定 69 失败；用户可自行改为 69 或 0）。
 pub const DEFAULT_TFTP_PORT_TEXT: &str = "6969";
@@ -43,8 +57,6 @@ pub const TFTP_MAX_RETRIES: usize = 5;
 pub const MAX_TFTP_SESSIONS: usize = 16;
 /// TFTP WRQ 单文件写入大小上限（64 MiB），防止恶意或误传耗尽磁盘。
 pub const MAX_TFTP_WRITE_BYTES: u64 = 64 * 1024 * 1024;
-/// TFTP 写入阶段使用的内部隐藏临时文件前缀（以 `.` 开头，沙箱读路径天然不可见）。
-pub const TFTP_TEMP_PREFIX: &str = ".kerminal-tftp-tmp-";
 
 /// Webhook 抓包保留最近请求条数上限。
 pub const MAX_WEBHOOK_REQUESTS: usize = 20;

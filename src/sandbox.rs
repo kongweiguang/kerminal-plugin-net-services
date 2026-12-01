@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    config::TFTP_TEMP_PREFIX,
+    config::SANDBOX_TEMP_PREFIX,
     error::{AppError, AppResult, ErrorKind},
     l10n::Key,
 };
@@ -69,6 +69,29 @@ pub fn verify_root_dir(raw: &Path) -> AppResult<PathBuf> {
         ));
     }
     Ok(canonical)
+}
+
+/// 计算系统用户默认根目录：优先可读的 `~/Downloads`，否则回退到用户主目录。
+///
+/// 用于在首次打开面板或草稿目录为空时自动预填，避免 HTTP/FTP/TFTP 启动按钮置灰；
+/// 候选目录同样须通过 `verify_root_dir` 与可读性检查，绝不预填符号链接或不可访问目录。
+pub fn default_root_dir() -> String {
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    let Some(home) = home else {
+        return String::new();
+    };
+    let downloads = home.join("Downloads");
+    for candidate in [downloads, home] {
+        if let Ok(canon) = verify_root_dir(&candidate)
+            && fs::read_dir(&canon).is_ok()
+        {
+            return display_root_path(&canon);
+        }
+    }
+    String::new()
 }
 
 /// 将规范化路径转换为面向用户的展示路径，仅去掉 Windows `\\?\` / `\\?\UNC\` 前缀。
@@ -243,7 +266,7 @@ impl TempWriteGuard {
         let pid = std::process::id();
         for _ in 0..32 {
             let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let temp_name = format!("{TFTP_TEMP_PREFIX}{pid}-{seq}.part");
+            let temp_name = format!("{SANDBOX_TEMP_PREFIX}{pid}-{seq}.part");
             let temp_path = parent_dir.join(temp_name);
             match OpenOptions::new()
                 .write(true)

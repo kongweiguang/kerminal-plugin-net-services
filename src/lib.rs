@@ -1,9 +1,10 @@
-//! `kerminal-plugin-net-services` 库根：导出四项本地网络服务、路径沙箱、管理器与协议入口。
+//! `kerminal-plugin-net-services` 库根：导出五项本地网络服务、路径沙箱、管理器与协议入口。
 //! @author kongweiguang
 
 pub mod config;
 pub mod entry;
 pub mod error;
+pub mod ftp_service;
 pub mod http_service;
 pub mod l10n;
 pub mod logs;

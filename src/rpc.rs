@@ -15,8 +15,9 @@ use crate::{
     error::{AppError, ErrorKind},
     l10n::{Key, Locale},
     manager::{
-        HttpStartInput, ServiceKind, ServiceManager, SpeedtestStartInput, TftpStartInput,
-        WebhookStartInput, project_full_view_data, project_live_patch, project_mcp_services,
+        FtpStartInput, HttpStartInput, ServiceKind, ServiceManager, SpeedtestStartInput,
+        TftpStartInput, WebhookStartInput, project_full_view_data, project_live_patch,
+        project_mcp_services,
     },
     net::parse_port_str,
     webhook_service::{parse_webhook_status_code, validate_webhook_status_code},
@@ -78,7 +79,7 @@ impl ViewRegistry {
         });
     }
 
-    /// `view.open`：登记视图实例、刷新最新本机网卡、恢复停机服务的草稿配置并返回完整实时快照。
+    /// `view.open`：登记视图实例、刷新最新本机网卡与默认目录、恢复停机草稿并返回完整实时快照。
     pub async fn open(
         self: &Arc<Self>,
         context: &Context,
@@ -142,7 +143,6 @@ impl ViewRegistry {
         }
         *self.context.lock().await = Some(context.clone());
 
-        // 复制与外链动作需要调用宿主双向能力，走独立路径且只回执调用窗口。
         match action {
             "http-copy-url" => {
                 return self
@@ -150,6 +150,17 @@ impl ViewRegistry {
                         context,
                         caller.as_deref(),
                         ServiceKind::Http,
+                        item_key,
+                        cancel,
+                    )
+                    .await;
+            }
+            "ftp-copy-url" => {
+                return self
+                    .copy_endpoint(
+                        context,
+                        caller.as_deref(),
+                        ServiceKind::Ftp,
                         item_key,
                         cancel,
                     )
@@ -194,6 +205,17 @@ impl ViewRegistry {
                         context,
                         caller.as_deref(),
                         ServiceKind::Http,
+                        item_key,
+                        cancel,
+                    )
+                    .await;
+            }
+            "ftp-copy-log" => {
+                return self
+                    .copy_log(
+                        context,
+                        caller.as_deref(),
+                        ServiceKind::Ftp,
                         item_key,
                         cancel,
                     )
@@ -252,19 +274,37 @@ impl ViewRegistry {
             obj.insert("error".into(), Value::Null);
             obj.insert("show_error".into(), Value::Bool(false));
             match action {
-                "http-start" | "http-stop" | "http-select-ip" => {
+                "stop-all" => {
+                    obj.insert("http_copied_ip".into(), json!(""));
+                    obj.insert("ftp_copied_ip".into(), json!(""));
+                    obj.insert("ftp_password".into(), json!(""));
+                    obj.insert("tftp_copied_ip".into(), json!(""));
+                    obj.insert("webhook_copied_ip".into(), json!(""));
+                    obj.insert("speedtest_copied_ip".into(), json!(""));
+                }
+                "http-start" | "http-quick-start" | "http-stop" | "http-select-ip" => {
                     obj.insert("http_copied_ip".into(), json!(""));
                 }
                 "http-clear-logs" => {
                     obj.insert("http_copied_log".into(), json!(""));
                 }
-                "tftp-start" | "tftp-stop" | "tftp-select-ip" => {
+                "ftp-start" | "ftp-quick-start" | "ftp-stop" | "ftp-select-ip" => {
+                    obj.insert("ftp_copied_ip".into(), json!(""));
+                    if matches!(action, "ftp-start" | "ftp-quick-start" | "ftp-stop") {
+                        // 启动/停止后清空密码输入框，避免明文长期滞留草稿。
+                        obj.insert("ftp_password".into(), json!(""));
+                    }
+                }
+                "ftp-clear-logs" => {
+                    obj.insert("ftp_copied_log".into(), json!(""));
+                }
+                "tftp-start" | "tftp-quick-start" | "tftp-stop" | "tftp-select-ip" => {
                     obj.insert("tftp_copied_ip".into(), json!(""));
                 }
                 "tftp-clear-logs" => {
                     obj.insert("tftp_copied_log".into(), json!(""));
                 }
-                "webhook-start" | "webhook-stop" | "webhook-select-ip" => {
+                "webhook-start" | "webhook-quick-start" | "webhook-stop" | "webhook-select-ip" => {
                     obj.insert("webhook_copied_ip".into(), json!(""));
                 }
                 "webhook-select-request" | "webhook-clear-requests" => {
@@ -274,7 +314,10 @@ impl ViewRegistry {
                         json!(Locale::detect().text(Key::WebhookCopyBody)),
                     );
                 }
-                "speedtest-start" | "speedtest-stop" | "speedtest-select-ip" => {
+                "speedtest-start"
+                | "speedtest-quick-start"
+                | "speedtest-stop"
+                | "speedtest-select-ip" => {
                     obj.insert("speedtest_copied_ip".into(), json!(""));
                 }
                 "speedtest-clear-logs" => {
@@ -306,7 +349,7 @@ impl ViewRegistry {
         }
     }
 
-    /// `view.snapshot`：返回可恢复的非敏感草稿配置与状态版本号。
+    /// `view.snapshot`：返回可恢复的非敏感草稿配置与状态版本号（绝不含口令）。
     pub fn snapshot_state(&self) -> Result<Value> {
         let snap = self.manager.snapshot().map_err(map_app_error)?;
         Ok(json!({
@@ -348,9 +391,14 @@ impl ViewRegistry {
                 let snap = self.manager.snapshot().map_err(map_app_error)?;
                 let structured = project_mcp_services(&snap);
                 let text = format!(
-                    "http={}, tftp={}, webhook={}, speedtest={}",
+                    "http={}, ftp={}, tftp={}, webhook={}, speedtest={}",
                     if snap.http.running {
                         snap.http.active_url.as_str()
+                    } else {
+                        "stopped"
+                    },
+                    if snap.ftp.running {
+                        snap.ftp.active_url.as_str()
                     } else {
                         "stopped"
                     },
@@ -405,8 +453,7 @@ impl ViewRegistry {
                         let root_dir = args
                             .get("root_dir")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .map(str::to_owned);
                         let directory_listing =
                             args.get("directory_listing").and_then(Value::as_bool);
                         self.manager
@@ -419,12 +466,39 @@ impl ViewRegistry {
                             .await
                             .map(|_| ())
                     }
+                    ServiceKind::Ftp => {
+                        let root_dir = args
+                            .get("root_dir")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let allow_write = args.get("allow_write").and_then(Value::as_bool);
+                        let anonymous = args.get("anonymous").and_then(Value::as_bool);
+                        let username = args
+                            .get("username")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let password = args
+                            .get("password")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        self.manager
+                            .start_ftp(FtpStartInput {
+                                root_dir,
+                                bind_ip,
+                                port,
+                                allow_write,
+                                anonymous,
+                                username,
+                                password,
+                            })
+                            .await
+                            .map(|_| ())
+                    }
                     ServiceKind::Tftp => {
                         let root_dir = args
                             .get("root_dir")
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                            .map(str::to_owned);
                         let allow_write = args.get("allow_write").and_then(Value::as_bool);
                         self.manager
                             .start_tftp(TftpStartInput {
@@ -489,22 +563,11 @@ impl ViewRegistry {
                 };
                 let stopped = match target.trim().to_ascii_lowercase().as_str() {
                     "http" => self.manager.stop_http().await,
+                    "ftp" => self.manager.stop_ftp().await,
                     "tftp" => self.manager.stop_tftp().await,
                     "webhook" => self.manager.stop_webhook().await,
                     "speedtest" => self.manager.stop_speedtest().await,
-                    "all" => {
-                        let h = self.manager.stop_http().await;
-                        let t = self.manager.stop_tftp().await;
-                        let w = self.manager.stop_webhook().await;
-                        let s = self.manager.stop_speedtest().await;
-                        match (h, t, w, s) {
-                            (Ok(a), Ok(b), Ok(c), Ok(d)) => Ok(a || b || c || d),
-                            (Err(err), _, _, _)
-                            | (_, Err(err), _, _)
-                            | (_, _, Err(err), _)
-                            | (_, _, _, Err(err)) => Err(err),
-                        }
-                    }
+                    "all" => self.manager.stop_all().await,
                     _ => Err(AppError::new(ErrorKind::Input, Key::ErrorServiceInvalid)),
                 };
                 if let Err(err) = stopped {
@@ -549,16 +612,11 @@ impl ViewRegistry {
         payload: &Value,
     ) -> crate::error::AppResult<()> {
         match action {
-            "http-start" => {
-                let root_dir = payload
-                    .get("http_root_dir")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let bind_ip = payload
-                    .get("http_bind_ip")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            "stop-all" => self.manager.stop_all().await.map(|_| ()),
+
+            "http-start" | "http-quick-start" => {
+                let root_dir = optional_non_empty_str(payload, "http_root_dir");
+                let bind_ip = optional_non_empty_str(payload, "http_bind_ip");
                 let port = match payload.get("http_port").and_then(Value::as_str) {
                     Some(raw) => Some(parse_port_str(raw)?),
                     None => None,
@@ -587,16 +645,47 @@ impl ViewRegistry {
                 Ok(())
             }
 
-            "tftp-start" => {
-                let root_dir = payload
-                    .get("tftp_root_dir")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let bind_ip = payload
-                    .get("tftp_bind_ip")
+            "ftp-start" | "ftp-quick-start" => {
+                let root_dir = optional_non_empty_str(payload, "ftp_root_dir");
+                let bind_ip = optional_non_empty_str(payload, "ftp_bind_ip");
+                let port = match payload.get("ftp_port").and_then(Value::as_str) {
+                    Some(raw) => Some(parse_port_str(raw)?),
+                    None => None,
+                };
+                let allow_write = payload.get("ftp_allow_write").and_then(Value::as_bool);
+                let anonymous = payload.get("ftp_anonymous").and_then(Value::as_bool);
+                let username = optional_non_empty_str(payload, "ftp_username");
+                let password = payload
+                    .get("ftp_password")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                self.manager
+                    .start_ftp(FtpStartInput {
+                        root_dir,
+                        bind_ip,
+                        port,
+                        allow_write,
+                        anonymous,
+                        username,
+                        password,
+                    })
+                    .await
+                    .map(|_| ())
+            }
+            "ftp-stop" => self.manager.stop_ftp().await.map(|_| ()),
+            "ftp-select-ip" => {
+                let ip = item_key
+                    .ok_or_else(|| AppError::new(ErrorKind::Input, Key::ErrorAddressInvalid))?;
+                self.manager.select_active_ip(ServiceKind::Ftp, ip)
+            }
+            "ftp-clear-logs" => {
+                self.manager.clear_logs(ServiceKind::Ftp);
+                Ok(())
+            }
+
+            "tftp-start" | "tftp-quick-start" => {
+                let root_dir = optional_non_empty_str(payload, "tftp_root_dir");
+                let bind_ip = optional_non_empty_str(payload, "tftp_bind_ip");
                 let port = match payload.get("tftp_port").and_then(Value::as_str) {
                     Some(raw) => Some(parse_port_str(raw)?),
                     None => None,
@@ -623,11 +712,8 @@ impl ViewRegistry {
                 Ok(())
             }
 
-            "webhook-start" => {
-                let bind_ip = payload
-                    .get("webhook_bind_ip")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            "webhook-start" | "webhook-quick-start" => {
+                let bind_ip = optional_non_empty_str(payload, "webhook_bind_ip");
                 let port = match payload.get("webhook_port").and_then(Value::as_str) {
                     Some(raw) => Some(parse_port_str(raw)?),
                     None => None,
@@ -661,11 +747,8 @@ impl ViewRegistry {
                 Ok(())
             }
 
-            "speedtest-start" => {
-                let bind_ip = payload
-                    .get("speedtest_bind_ip")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            "speedtest-start" | "speedtest-quick-start" => {
+                let bind_ip = optional_non_empty_str(payload, "speedtest_bind_ip");
                 let port = match payload.get("speedtest_port").and_then(Value::as_str) {
                     Some(raw) => Some(parse_port_str(raw)?),
                     None => None,
@@ -708,6 +791,7 @@ impl ViewRegistry {
 
         let copied_field = match kind {
             ServiceKind::Http => "http_copied_ip",
+            ServiceKind::Ftp => "ftp_copied_ip",
             ServiceKind::Tftp => "tftp_copied_ip",
             ServiceKind::Webhook => "webhook_copied_ip",
             ServiceKind::Speedtest => "speedtest_copied_ip",
@@ -747,6 +831,7 @@ impl ViewRegistry {
 
         let copied_field = match kind {
             ServiceKind::Http => "http_copied_log",
+            ServiceKind::Ftp => "ftp_copied_log",
             ServiceKind::Tftp => "tftp_copied_log",
             ServiceKind::Webhook => "webhook_copied_req",
             ServiceKind::Speedtest => "speedtest_copied_log",
@@ -841,6 +926,15 @@ impl ViewRegistry {
                 .await;
         }
     }
+}
+
+/// 读取表单中的可选非空字符串；空白时返回 `None`，让管理器自然回落当前已预填草稿。
+fn optional_non_empty_str(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 fn instance_id(params: &Value) -> Result<String> {

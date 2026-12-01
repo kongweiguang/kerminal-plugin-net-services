@@ -6,8 +6,8 @@
     "en": "Local Net Services"
   },
   "description": {
-    "zh-CN": "内置 HTTP 直链与静态预览、TFTP 固件传输、Webhook 请求抓包与内网带宽测速四项高频本地运维服务。",
-    "en": "Built-in HTTP direct file & static preview, RFC 1350 TFTP firmware server, Webhook request inspector, and LAN bandwidth speedtest."
+    "zh-CN": "内置 HTTP 直链与静态预览、FTP 文件服务、TFTP 固件传输、Webhook 请求抓包与内网带宽测速五项高频本地运维服务。",
+    "en": "Built-in HTTP direct file & static preview, RFC 959 FTP server, RFC 1350 TFTP firmware server, Webhook request catcher, and LAN bandwidth speedtest."
   },
   "version": "0.1.0",
   "api": ">=1.1.0 <2.0.0",
@@ -61,12 +61,12 @@
           "properties": {
             "service": {
               "type": "string",
-              "enum": ["http", "tftp", "webhook", "speedtest"],
+              "enum": ["http", "ftp", "tftp", "webhook", "speedtest"],
               "description": "Service kind to start"
             },
             "root_dir": {
               "type": "string",
-              "description": "Local root directory (required for http and tftp)"
+              "description": "Local root directory (optional for http/ftp/tftp; defaults to user Downloads or home)"
             },
             "bind_ip": {
               "type": "string",
@@ -84,7 +84,19 @@
             },
             "allow_write": {
               "type": "boolean",
-              "description": "Allow TFTP WRQ uploads without overwriting existing files (default false)"
+              "description": "Allow FTP STOR or TFTP WRQ uploads without overwriting existing files (default false)"
+            },
+            "anonymous": {
+              "type": "boolean",
+              "description": "Allow anonymous FTP login (default true)"
+            },
+            "username": {
+              "type": "string",
+              "description": "FTP username when anonymous is false (default kerminal)"
+            },
+            "password": {
+              "type": "string",
+              "description": "FTP password when anonymous is false (auto-generated one-time password if empty)"
             },
             "status_code": {
               "type": "integer",
@@ -104,7 +116,7 @@
           "properties": {
             "service": {
               "type": "string",
-              "enum": ["http", "tftp", "webhook", "speedtest", "all"],
+              "enum": ["http", "ftp", "tftp", "webhook", "speedtest", "all"],
               "description": "Service kind to stop, or all"
             }
           },

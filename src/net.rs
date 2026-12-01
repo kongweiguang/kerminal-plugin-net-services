@@ -263,9 +263,43 @@ pub fn build_endpoint_items(bound: SocketAddr, addresses: &[ListenAddress]) -> V
         .collect()
 }
 
+/// 构造 FTP 直链列表项（含 `ftp://ip:port/`、`group` 与网卡 `hint`）。
+pub fn build_ftp_url_items(bound: SocketAddr, addresses: &[ListenAddress]) -> Vec<HttpUrlItem> {
+    let locale = Locale::detect();
+    concrete_ips_for_bound(bound, addresses)
+        .into_iter()
+        .map(|(ip, label)| {
+            let group = if ip.is_loopback() {
+                locale.text(Key::GroupLocal)
+            } else {
+                locale.text(Key::GroupLan)
+            }
+            .to_owned();
+            let hint = if ip.is_loopback() {
+                locale.text(Key::ActiveIpLoopback).to_owned()
+            } else if !label.is_empty() && label != "loopback" {
+                label
+            } else {
+                String::new()
+            };
+            HttpUrlItem {
+                ip: ip.to_string(),
+                url: format_ftp_url(ip, bound.port()),
+                group,
+                hint,
+            }
+        })
+        .collect()
+}
+
 /// 按 IPv4/IPv6 语法安全格式化 `http://host:port/` 基准 URL。
 pub fn format_http_url(ip: IpAddr, port: u16) -> String {
     format!("http://{}/", format_host_port(ip, port))
+}
+
+/// 按 IPv4/IPv6 语法安全格式化 `ftp://host:port/` 基准 URL。
+pub fn format_ftp_url(ip: IpAddr, port: u16) -> String {
+    format!("ftp://{}/", format_host_port(ip, port))
 }
 
 /// 按 IPv4/IPv6 语法格式化 `host:port`。

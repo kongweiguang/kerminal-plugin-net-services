@@ -53,6 +53,7 @@ pub enum Key {
     GroupLan,
     GroupLocal,
     HttpStats,
+    FtpStats,
     TftpStats,
     WebhookStats,
     WebhookCopyBody,
@@ -82,7 +83,7 @@ impl Key {
     /// 中英文成对维护，防止单边漏配导致混合语言或空文案。
     fn pair(self) -> (&'static str, &'static str) {
         match self {
-            Self::SummaryRunningCount => ("{n} 项运行中", "{n} running"),
+            Self::SummaryRunningCount => ("{n} 个服务运行中", "{n} running"),
             Self::AddressOptionLoopback => ("127.0.0.1 · 仅本机", "127.0.0.1 · This device only"),
             Self::AddressOptionAllInterfaces => {
                 ("0.0.0.0 · 所有 IPv4 网卡", "0.0.0.0 · All IPv4 adapters")
@@ -93,6 +94,10 @@ impl Key {
             Self::HttpStats => (
                 "请求 {req} 次 · 已发送 {bytes}",
                 "{req} requests · {bytes} sent",
+            ),
+            Self::FtpStats => (
+                "下载 {retr} · 上传 {stor} · 发送 {tx} · 接收 {rx}",
+                "RETR {retr} · STOR {stor} · TX {tx} · RX {rx}",
             ),
             Self::TftpStats => (
                 "读取 {rrq} · 写入 {wrq} · 发送 {tx} · 接收 {rx}",

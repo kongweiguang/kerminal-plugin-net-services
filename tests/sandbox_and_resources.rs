@@ -233,20 +233,42 @@ fn panel_view_tabs_icons_and_qrcode_visibility_contract() {
 
     let allowed_icons = ["play", "circle-stop", "external-link", "trash", "copy"];
     let mut button_icons = Vec::new();
+    let mut actions = Vec::new();
     let mut qr_nodes = Vec::new();
     let mut tab_ids = Vec::new();
+    let mut node_count = 0usize;
+    let mut max_depth = 0usize;
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         node: &Value,
+        depth: usize,
+        node_count: &mut usize,
+        max_depth: &mut usize,
         button_icons: &mut Vec<String>,
+        actions: &mut Vec<String>,
         qr_nodes: &mut Vec<Value>,
         tab_ids: &mut Vec<String>,
     ) {
         if let Some(obj) = node.as_object() {
-            if obj.get("type").and_then(Value::as_str) == Some("button")
-                && let Some(icon) = obj.get("icon").and_then(Value::as_str)
-            {
-                button_icons.push(icon.to_owned());
+            let is_node = obj.get("type").and_then(Value::as_str).is_some();
+            let next_depth = if is_node {
+                *node_count += 1;
+                let d = depth + 1;
+                if d > *max_depth {
+                    *max_depth = d;
+                }
+                d
+            } else {
+                depth
+            };
+            if obj.get("type").and_then(Value::as_str) == Some("button") {
+                if let Some(icon) = obj.get("icon").and_then(Value::as_str) {
+                    button_icons.push(icon.to_owned());
+                }
+                if let Some(action) = obj.get("action").and_then(Value::as_str) {
+                    actions.push(action.to_owned());
+                }
             }
             if obj.get("type").and_then(Value::as_str) == Some("qrcode") {
                 qr_nodes.push(node.clone());
@@ -261,22 +283,56 @@ fn panel_view_tabs_icons_and_qrcode_visibility_contract() {
                 }
             }
             for v in obj.values() {
-                walk(v, button_icons, qr_nodes, tab_ids);
+                walk(
+                    v,
+                    next_depth,
+                    node_count,
+                    max_depth,
+                    button_icons,
+                    actions,
+                    qr_nodes,
+                    tab_ids,
+                );
             }
         } else if let Some(arr) = node.as_array() {
             for item in arr {
-                walk(item, button_icons, qr_nodes, tab_ids);
+                walk(
+                    item,
+                    depth,
+                    node_count,
+                    max_depth,
+                    button_icons,
+                    actions,
+                    qr_nodes,
+                    tab_ids,
+                );
             }
         }
     }
 
     walk(
         &view["root"],
+        0,
+        &mut node_count,
+        &mut max_depth,
         &mut button_icons,
+        &mut actions,
         &mut qr_nodes,
         &mut tab_ids,
     );
-    assert_eq!(tab_ids, vec!["http", "tftp", "webhook", "speedtest"]);
+    assert_eq!(
+        tab_ids,
+        vec!["overview", "http", "ftp", "tftp", "webhook", "speedtest"]
+    );
+    assert!(
+        node_count <= 512,
+        "panel.json node count {node_count} exceeds MAX_VIEW_NODES=512"
+    );
+    assert!(
+        max_depth <= 24,
+        "panel.json depth {max_depth} exceeds MAX_VIEW_DEPTH=24"
+    );
+    assert!(actions.iter().any(|a| a == "stop-all"));
     assert!(!button_icons.is_empty());
     for icon in &button_icons {
         assert_ne!(icon, "trash-2", "trash-2 does not exist in gpui-kit-assets");
@@ -291,7 +347,31 @@ fn panel_view_tabs_icons_and_qrcode_visibility_contract() {
     assert_eq!(qr_nodes[0]["visible"], json!("$http_has_qr"));
 }
 
-/// 验证网卡变化刷新时，四个停机服务的失效 IP 会回退至新默认地址，而通配/回环保持不变。
+/// 验证首次初始化与恢复空目录草稿时自动预填可读默认目录（Downloads 或主目录）。
+#[test]
+fn default_root_dir_prefills_non_empty_valid_directory() {
+    let manager = ServiceManager::new();
+    let initial = manager.snapshot().unwrap();
+    assert!(
+        !initial.drafts.http_root_dir.is_empty(),
+        "http_root_dir should be prefilled"
+    );
+    assert_eq!(initial.drafts.ftp_root_dir, initial.drafts.http_root_dir);
+    assert_eq!(initial.drafts.tftp_root_dir, initial.drafts.http_root_dir);
+    assert!(Path::new(&initial.drafts.http_root_dir).is_dir());
+
+    manager.restore_drafts(&json!({
+        "http_root_dir": "",
+        "ftp_root_dir": "   ",
+        "tftp_root_dir": ""
+    }));
+    let restored = manager.snapshot().unwrap();
+    assert!(!restored.drafts.http_root_dir.is_empty());
+    assert!(!restored.drafts.ftp_root_dir.is_empty());
+    assert!(!restored.drafts.tftp_root_dir.is_empty());
+}
+
+/// 验证网卡变化刷新时，五个停机服务的失效 IP 会回退至新默认地址，而通配/回环保持不变。
 #[test]
 fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
     let manager = ServiceManager::new();
@@ -308,6 +388,7 @@ fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
     manager.refresh_addresses_with(initial);
     manager.restore_drafts(&json!({
         "http_bind_ip": "192.168.10.5",
+        "ftp_bind_ip": "192.168.10.5",
         "tftp_bind_ip": "0.0.0.0",
         "webhook_bind_ip": "192.168.10.5",
         "speedtest_bind_ip": "127.0.0.1"
@@ -327,6 +408,7 @@ fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
 
     let snap = manager.snapshot().unwrap();
     assert_eq!(snap.drafts.http_bind_ip, "10.0.0.8");
+    assert_eq!(snap.drafts.ftp_bind_ip, "10.0.0.8");
     assert_eq!(snap.drafts.tftp_bind_ip, "0.0.0.0");
     assert_eq!(snap.drafts.webhook_bind_ip, "10.0.0.8");
     assert_eq!(snap.drafts.speedtest_bind_ip, "127.0.0.1");
