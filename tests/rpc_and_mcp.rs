@@ -135,6 +135,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         )
         .await;
     assert_eq!(open1["result"]["data"]["http_running"], false);
+    assert_eq!(open1["result"]["data"]["http_has_qr"], false);
     assert_eq!(open1["result"]["data"]["none_running"], true);
 
     let start_http = rpc
@@ -155,6 +156,7 @@ async fn rpc_lifecycle_view_persistence_and_mcp_contract() {
         .await;
     let patch = &start_http["result"]["patch"];
     assert_eq!(patch["http_running"], true);
+    assert_eq!(patch["http_has_qr"], true);
     assert_eq!(patch["any_running"], true);
     let qr = patch["httpQr"].as_str().unwrap();
     assert!(!qr.is_empty());

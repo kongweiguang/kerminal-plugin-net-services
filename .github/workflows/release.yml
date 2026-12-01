@@ -1,8 +1,7 @@
 # @author kongweiguang
-# 派生自 SDK 模板 sdk/templates/release.yml：本插件是 Rust Sidecar，构建与校验完全复用
-# `kerminal-plugin build/check/package` 与真实二进制 conformance，保留模板的四平台矩阵。
-# 声明式视图位于 resources/views/，由 CLI 随 resources/** 原样复制到包根；
-# 浏览器页面在编译期嵌入 Sidecar 二进制，不需要额外前端打包步骤。
+# 派生自 SDK 模板 sdk/templates/release.yml：本插件（kerminal-plugin-net-services）为纯 Rust Sidecar，
+# 构建与校验完全复用 `kerminal-plugin build/check/package` 与真实二进制 conformance，保留四平台矩阵。
+# 声明式原生视图、图标与国际化资源位于 resources/，由 CLI 原样复制到包根，无需额外前端打包步骤。
 # 发布前置条件（未满足前不得推送 v* 标签）：仓库变量 KERMINAL_SDK_REF 必须指向同时包含
 # sdk/cli、sdk/protocol 与 sdk/rust 的完整 40 位提交 SHA。可选变量 KERMINAL_SDK_REPOSITORY（默认
 # kongweiguang/Kerminal）、KERMINAL_PLUGIN_OFFICIAL（官方保留 ID 使用 true）；私有 SDK

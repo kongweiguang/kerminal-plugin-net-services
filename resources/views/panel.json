@@ -19,6 +19,7 @@
     "http_active_ip": "",
     "http_copied_ip": "",
     "httpQr": "",
+    "http_has_qr": false,
     "http_curl_cmd": "",
     "http_stats": "",
     "http_logs": [],
@@ -227,7 +228,8 @@
                       },
                       {
                         "type": "qrcode",
-                        "matrix": "$httpQr"
+                        "matrix": "$httpQr",
+                        "visible": "$http_has_qr"
                       },
                       {
                         "type": "keyvalue",
@@ -279,7 +281,7 @@
                             "type": "button",
                             "action": "http-clear-logs",
                             "label": "%action.clear_logs%",
-                            "icon": "trash-2",
+                            "icon": "trash",
                             "variant": "ghost"
                           }
                         ]
@@ -470,7 +472,7 @@
                             "type": "button",
                             "action": "tftp-clear-logs",
                             "label": "%action.clear_logs%",
-                            "icon": "trash-2",
+                            "icon": "trash",
                             "variant": "ghost"
                           }
                         ]
@@ -657,7 +659,7 @@
                             "type": "button",
                             "action": "echo-clear-logs",
                             "label": "%action.clear_logs%",
-                            "icon": "trash-2",
+                            "icon": "trash",
                             "variant": "ghost"
                           }
                         ]

@@ -239,6 +239,30 @@ impl ServiceManager {
             .send_modify(|rev| *rev = rev.saturating_add(1));
     }
 
+    /// 重新枚举本机网卡并刷新停机服务的草稿绑定地址，避免切换 Wi-Fi/以太网后下拉项失效。
+    pub fn refresh_addresses(&self) {
+        self.refresh_addresses_with(list_addresses());
+    }
+
+    /// 使用给定网卡列表刷新内部地址候选：若停机服务的草稿绑定 IP 不再属于当前本机
+    /// （且不是空串、`0.0.0.0`/`::` 或回环地址），则回退为新默认监听地址。
+    pub fn refresh_addresses_with(&self, addresses: Vec<ListenAddress>) {
+        let Ok(mut inner) = self.state.lock() else {
+            return;
+        };
+        let fallback = default_bind_ip(&addresses);
+        if inner.http.is_none() && is_stale_draft_bind_ip(&inner.drafts.http_bind_ip, &addresses) {
+            inner.drafts.http_bind_ip = fallback.clone();
+        }
+        if inner.tftp.is_none() && is_stale_draft_bind_ip(&inner.drafts.tftp_bind_ip, &addresses) {
+            inner.drafts.tftp_bind_ip = fallback.clone();
+        }
+        if inner.echo.is_none() && is_stale_draft_bind_ip(&inner.drafts.echo_bind_ip, &addresses) {
+            inner.drafts.echo_bind_ip = fallback;
+        }
+        inner.addresses = addresses;
+    }
+
     /// 从宿主保存的视图状态恢复非敏感草稿；仅当对应服务未运行时才覆盖草稿字段。
     pub fn restore_drafts(&self, saved: &Value) {
         let Ok(mut inner) = self.state.lock() else {
@@ -882,6 +906,21 @@ impl ServiceManager {
     }
 }
 
+/// 判断草稿绑定地址是否已过期（非空、非通配、非回环且不在当前本机网卡列表中）。
+fn is_stale_draft_bind_ip(raw: &str, addresses: &[ListenAddress]) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return true;
+    };
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    !addresses.iter().any(|candidate| candidate.ip == ip)
+}
+
 /// 将快照投影为完整视图数据（用于 `view.open`）。
 pub fn project_full_view_data(snap: &ManagerSnapshot) -> Value {
     let mut data = project_live_patch(snap);
@@ -996,6 +1035,7 @@ pub fn project_live_patch(snap: &ManagerSnapshot) -> Value {
         "http_url_items": snap.http.url_items,
         "http_active_ip": snap.http.active_ip,
         "httpQr": snap.http.qr_matrix,
+        "http_has_qr": !snap.http.qr_matrix.is_empty(),
         "http_curl_cmd": http_curl_cmd,
         "http_stats": http_stats,
         "http_logs": snap.http.logs,

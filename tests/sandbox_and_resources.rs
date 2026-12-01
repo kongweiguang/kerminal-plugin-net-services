@@ -1,17 +1,24 @@
 //! 路径沙箱、临时写入原子提交、二维码矩阵与清单/本地化资源一致性测试。
 //! @author kongweiguang
 
-use std::{collections::BTreeSet, fs, io::Write, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+};
 
 use kerminal_plugin_net_services::{
     logs::{ActivityLog, sanitize_payload_preview},
-    net::encode_qr_matrix,
+    manager::ServiceManager,
+    net::{ListenAddress, encode_qr_matrix},
     sandbox::{
         ResolveError, TempWriteGuard, WritePrepareError, normalize_rel_path, resolve_existing_path,
         verify_root_dir,
     },
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 /// 验证相对路径归一化严格拒绝越界、隐藏文件、盘符、反斜杠与控制字符。
@@ -221,6 +228,96 @@ fn l10n_keys_cover_manifest_and_view_with_matching_locales() {
             "zh-CN.json missing referenced key: {key}"
         );
     }
+}
+
+/// 验证 `panel.json` 中全部按钮内置图标名均在已核实的 `gpui-kit-assets` 允许集合内（绝不含 `trash-2`），
+/// 且 `qrcode` 节点具备 `$http_has_qr` 可见性门控，避免空矩阵时宿主渲染红字错误。
+#[test]
+fn panel_view_icons_and_qrcode_visibility_contract() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let view: Value =
+        serde_json::from_slice(&fs::read(root.join("resources/views/panel.json")).unwrap())
+            .unwrap();
+
+    assert_eq!(view["data"]["http_has_qr"], json!(false));
+
+    let allowed_icons = ["play", "circle-stop", "external-link", "trash"];
+    let mut button_icons = Vec::new();
+    let mut qr_nodes = Vec::new();
+
+    fn walk(node: &Value, button_icons: &mut Vec<String>, qr_nodes: &mut Vec<Value>) {
+        if let Some(obj) = node.as_object() {
+            if obj.get("type").and_then(Value::as_str) == Some("button")
+                && let Some(icon) = obj.get("icon").and_then(Value::as_str)
+            {
+                button_icons.push(icon.to_owned());
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("qrcode") {
+                qr_nodes.push(node.clone());
+            }
+            for v in obj.values() {
+                walk(v, button_icons, qr_nodes);
+            }
+        } else if let Some(arr) = node.as_array() {
+            for item in arr {
+                walk(item, button_icons, qr_nodes);
+            }
+        }
+    }
+
+    walk(&view["root"], &mut button_icons, &mut qr_nodes);
+    assert!(!button_icons.is_empty());
+    for icon in &button_icons {
+        assert_ne!(icon, "trash-2", "trash-2 does not exist in gpui-kit-assets");
+        assert!(
+            allowed_icons.contains(&icon.as_str()),
+            "unverified builtin icon in panel.json: {icon}"
+        );
+    }
+
+    assert_eq!(qr_nodes.len(), 1);
+    assert_eq!(qr_nodes[0]["matrix"], json!("$httpQr"));
+    assert_eq!(qr_nodes[0]["visible"], json!("$http_has_qr"));
+}
+
+/// 验证网卡变化刷新时，停机服务的失效 IP 会回退至新默认地址，而通配/回环/仍存在 IP 保持不变。
+#[test]
+fn refresh_addresses_resets_stale_stopped_bind_ips_only() {
+    let manager = ServiceManager::new();
+    let initial = vec![
+        ListenAddress {
+            ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 5)),
+            label: "Wi-Fi".to_owned(),
+        },
+        ListenAddress {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            label: "loopback".to_owned(),
+        },
+    ];
+    manager.refresh_addresses_with(initial);
+    manager.restore_drafts(&json!({
+        "http_bind_ip": "192.168.10.5",
+        "tftp_bind_ip": "0.0.0.0",
+        "echo_bind_ip": "127.0.0.1"
+    }));
+
+    // 切换到新网段：旧 Wi-Fi IP 消失，新以太网 IP 上线。
+    let switched = vec![
+        ListenAddress {
+            ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)),
+            label: "Ethernet".to_owned(),
+        },
+        ListenAddress {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            label: "loopback".to_owned(),
+        },
+    ];
+    manager.refresh_addresses_with(switched);
+
+    let snap = manager.snapshot().unwrap();
+    assert_eq!(snap.drafts.http_bind_ip, "10.0.0.8");
+    assert_eq!(snap.drafts.tftp_bind_ip, "0.0.0.0");
+    assert_eq!(snap.drafts.echo_bind_ip, "127.0.0.1");
 }
 
 #[cfg(windows)]

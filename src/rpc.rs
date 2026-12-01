@@ -105,6 +105,7 @@ impl ViewRegistry {
             }
         }
         self.ensure_watcher_started();
+        self.manager.refresh_addresses();
 
         if let Some(saved_state) = params.get("state") {
             self.manager.restore_drafts(saved_state);
