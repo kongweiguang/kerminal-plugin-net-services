@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "id": "kongweiguang.net-services",
+  "name": {
+    "zh-CN": "本地网络微服",
+    "en": "Local Net Services"
+  },
+  "description": {
+    "zh-CN": "内置静态 HTTP 直链、RFC 1350 TFTP 与 TCP/UDP Echo 调试微服，适合固件烧录、内网拉取与连通性排查。",
+    "en": "Built-in read-only HTTP direct server, RFC 1350 TFTP server, and TCP/UDP Echo & Sink services for firmware flashing and network debugging."
+  },
+  "version": "0.1.0",
+  "api": ">=1.1.0 <2.0.0",
+  "publisher": "kongweiguang",
+  "license": "GPL-3.0-or-later",
+  "repository": "https://github.com/kongweiguang/kerminal-plugin-net-services",
+  "categories": [
+    "network"
+  ],
+  "icon": "icon.svg",
+  "runtime": {
+    "kind": "sidecar",
+    "main": {
+      "windows-x86_64": "bin/kerminal-plugin-sidecar.exe",
+      "linux-x86_64": "bin/kerminal-plugin-sidecar",
+      "macos-x86_64": "bin/kerminal-plugin-sidecar",
+      "macos-aarch64": "bin/kerminal-plugin-sidecar"
+    },
+    "activation": "on-demand"
+  },
+  "permissions": [
+    "full-access",
+    "clipboard.write",
+    "shell.openExternal"
+  ],
+  "contributes": {
+    "tools": [
+      {
+        "id": "net-services.panel",
+        "title": "%tool.title%",
+        "view": "net.services.panel",
+        "scope": "window",
+        "icon": "icon.svg"
+      }
+    ],
+    "mcp_tools": [
+      {
+        "name": "list_services",
+        "description": "%mcp.list_services.description%",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "start_service",
+        "description": "%mcp.start_service.description%",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "enum": ["http", "tftp", "echo"],
+              "description": "Service kind to start"
+            },
+            "root_dir": {
+              "type": "string",
+              "description": "Local root directory (required for http and tftp)"
+            },
+            "bind_ip": {
+              "type": "string",
+              "description": "Local IPv4/IPv6 bind address or 0.0.0.0"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535,
+              "description": "Listen port (0 for automatic ephemeral port)"
+            },
+            "allow_write": {
+              "type": "boolean",
+              "description": "Allow TFTP WRQ uploads without overwriting existing files (default false)"
+            },
+            "directory_listing": {
+              "type": "boolean",
+              "description": "Enable read-only HTML directory listing for HTTP (default false)"
+            },
+            "protocol": {
+              "type": "string",
+              "enum": ["tcp", "udp"],
+              "description": "Transport protocol for echo service (default tcp)"
+            },
+            "echo_back": {
+              "type": "boolean",
+              "description": "Echo received payload back to sender when true, or act as silent sink when false (default true)"
+            }
+          },
+          "required": ["service"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "stop_service",
+        "description": "%mcp.stop_service.description%",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "enum": ["http", "tftp", "echo", "all"],
+              "description": "Service kind to stop, or all"
+            }
+          },
+          "required": ["service"],
+          "additionalProperties": false
+        }
+      }
+    ]
+  },
+  "views": {
+    "net.services.panel": {
+      "kind": "native",
+      "file": "views/panel.json"
+    }
+  },
+  "l10n": "l10n"
+}

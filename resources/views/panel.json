@@ -1,0 +1,686 @@
+{
+  "schema": 1,
+  "data": {
+    "bind_ip_options": [],
+    "any_running": false,
+    "none_running": true,
+    "summary_badge": "",
+    "error": null,
+    "show_error": false,
+    "http_root_dir": "",
+    "http_shared_root": "",
+    "http_bind_ip": "",
+    "http_port": "0",
+    "http_directory_listing": false,
+    "http_running": false,
+    "http_stopped": true,
+    "http_busy": false,
+    "http_url_items": [],
+    "http_active_ip": "",
+    "http_copied_ip": "",
+    "httpQr": "",
+    "http_curl_cmd": "",
+    "http_stats": "",
+    "http_logs": [],
+    "http_has_logs": false,
+    "http_log_caption": "",
+    "http_copied_log": "",
+    "tftp_root_dir": "",
+    "tftp_shared_root": "",
+    "tftp_bind_ip": "",
+    "tftp_port": "6969",
+    "tftp_allow_write": false,
+    "tftp_running": false,
+    "tftp_stopped": true,
+    "tftp_running_ro": false,
+    "tftp_running_rw": false,
+    "tftp_busy": false,
+    "tftp_endpoint_items": [],
+    "tftp_active_ip": "",
+    "tftp_copied_ip": "",
+    "tftp_cmd": "",
+    "tftp_stats": "",
+    "tftp_logs": [],
+    "tftp_has_logs": false,
+    "tftp_log_caption": "",
+    "tftp_copied_log": "",
+    "echo_protocol": "tcp",
+    "echo_bind_ip": "",
+    "echo_port": "0",
+    "echo_back": true,
+    "echo_running": false,
+    "echo_stopped": true,
+    "echo_busy": false,
+    "echo_mode_badge": "",
+    "echo_endpoint_items": [],
+    "echo_active_ip": "",
+    "echo_copied_ip": "",
+    "echo_cmd": "",
+    "echo_stats": "",
+    "echo_logs": [],
+    "echo_has_logs": false,
+    "echo_log_caption": "",
+    "echo_copied_log": ""
+  },
+  "root": {
+    "type": "scroll",
+    "appearance": "inset",
+    "action_error": "$error",
+    "child": {
+      "type": "stack",
+      "gap": "md",
+      "children": [
+        {
+          "type": "row",
+          "appearance": "header",
+          "gap": "sm",
+          "children": [
+            {
+              "type": "text",
+              "appearance": "title",
+              "text": "%tool.title%"
+            },
+            {
+              "type": "badge",
+              "text": "$summary_badge",
+              "tone": "success",
+              "visible": "$any_running"
+            },
+            {
+              "type": "badge",
+              "text": "%status.idle%",
+              "tone": "muted",
+              "visible": "$none_running"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "appearance": "value",
+          "text": "$error",
+          "tone": "danger",
+          "visible": "$show_error"
+        },
+        {
+          "type": "tabs",
+          "tabs": [
+            {
+              "id": "http",
+              "title": "%tab.http%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "row",
+                    "appearance": "header",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "badge",
+                            "text": "%status.running%",
+                            "tone": "success",
+                            "visible": "$http_running"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%status.stopped%",
+                            "tone": "muted",
+                            "visible": "$http_stopped"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "action": "http-start",
+                        "requires_text": "$http_root_dir",
+                        "label": "%action.start%",
+                        "icon": "play",
+                        "variant": "primary",
+                        "busy": "$http_busy",
+                        "visible": "$http_stopped"
+                      },
+                      {
+                        "type": "button",
+                        "action": "http-stop",
+                        "label": "%action.stop%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$http_busy",
+                        "visible": "$http_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$http_stopped",
+                    "children": [
+                      {
+                        "type": "path",
+                        "bind": "http_root_dir",
+                        "label": "%field.root_dir%",
+                        "mode": "directory"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "http_bind_ip",
+                        "label": "%field.bind_ip%",
+                        "placeholder": "%placeholder.bind_ip%",
+                        "select_options": "$bind_ip_options"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "http_port",
+                        "label": "%field.port%",
+                        "placeholder": "%placeholder.port_auto%"
+                      },
+                      {
+                        "type": "switch",
+                        "bind": "http_directory_listing",
+                        "label": "%field.directory_listing%"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$http_running",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.root_dir%",
+                        "value": "$http_shared_root",
+                        "monospace": true
+                      },
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.urls%"
+                          },
+                          {
+                            "id": "http-urls",
+                            "type": "list",
+                            "items": "$http_url_items",
+                            "key": "ip",
+                            "title": "url",
+                            "subtitle": "group",
+                            "on_activate": "http-select-ip",
+                            "appearance": "flat-copy-list",
+                            "row_action": "http-copy-url",
+                            "selected_binding": "$http_active_ip",
+                            "copied_binding": "$http_copied_ip"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "qrcode",
+                        "matrix": "$httpQr"
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.curl_example%",
+                        "value": "$http_curl_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "button",
+                            "action": "http-open-browser",
+                            "label": "%action.open_browser%",
+                            "icon": "external-link",
+                            "variant": "secondary"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "centered-caption",
+                        "text": "$http_stats",
+                        "tone": "muted"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.recent_requests%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$http_has_logs",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "text": "$http_log_caption",
+                            "tone": "muted"
+                          },
+                          {
+                            "type": "button",
+                            "action": "http-clear-logs",
+                            "label": "%action.clear_logs%",
+                            "icon": "trash-2",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "http-logs",
+                        "type": "list",
+                        "items": "$http_logs",
+                        "key": "id",
+                        "title": "summary",
+                        "subtitle": "group",
+                        "appearance": "flat-copy-list",
+                        "row_action": "http-copy-log",
+                        "copied_binding": "$http_copied_log"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "tftp",
+              "title": "%tab.tftp%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "row",
+                    "appearance": "header",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "badge",
+                            "text": "%status.running%",
+                            "tone": "success",
+                            "visible": "$tftp_running"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%status.stopped%",
+                            "tone": "muted",
+                            "visible": "$tftp_stopped"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.read_only%",
+                            "tone": "default",
+                            "visible": "$tftp_running_ro"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%badge.read_write%",
+                            "tone": "warning",
+                            "visible": "$tftp_running_rw"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "action": "tftp-start",
+                        "requires_text": "$tftp_root_dir",
+                        "label": "%action.start%",
+                        "icon": "play",
+                        "variant": "primary",
+                        "busy": "$tftp_busy",
+                        "visible": "$tftp_stopped"
+                      },
+                      {
+                        "type": "button",
+                        "action": "tftp-stop",
+                        "label": "%action.stop%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$tftp_busy",
+                        "visible": "$tftp_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$tftp_stopped",
+                    "children": [
+                      {
+                        "type": "path",
+                        "bind": "tftp_root_dir",
+                        "label": "%field.root_dir%",
+                        "mode": "directory"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "tftp_bind_ip",
+                        "label": "%field.bind_ip%",
+                        "placeholder": "%placeholder.bind_ip%",
+                        "select_options": "$bind_ip_options"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "tftp_port",
+                        "label": "%field.port%",
+                        "placeholder": "%placeholder.tftp_port%"
+                      },
+                      {
+                        "type": "switch",
+                        "bind": "tftp_allow_write",
+                        "label": "%field.allow_write%"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$tftp_running",
+                    "children": [
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.root_dir%",
+                        "value": "$tftp_shared_root",
+                        "monospace": true
+                      },
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.endpoints%"
+                          },
+                          {
+                            "id": "tftp-endpoints",
+                            "type": "list",
+                            "items": "$tftp_endpoint_items",
+                            "key": "ip",
+                            "title": "endpoint",
+                            "subtitle": "group",
+                            "on_activate": "tftp-select-ip",
+                            "appearance": "flat-copy-list",
+                            "row_action": "tftp-copy-endpoint",
+                            "selected_binding": "$tftp_active_ip",
+                            "copied_binding": "$tftp_copied_ip"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.tftp_example%",
+                        "value": "$tftp_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "centered-caption",
+                        "text": "$tftp_stats",
+                        "tone": "muted"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.recent_transfers%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$tftp_has_logs",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "text": "$tftp_log_caption",
+                            "tone": "muted"
+                          },
+                          {
+                            "type": "button",
+                            "action": "tftp-clear-logs",
+                            "label": "%action.clear_logs%",
+                            "icon": "trash-2",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "tftp-logs",
+                        "type": "list",
+                        "items": "$tftp_logs",
+                        "key": "id",
+                        "title": "summary",
+                        "subtitle": "group",
+                        "appearance": "flat-copy-list",
+                        "row_action": "tftp-copy-log",
+                        "copied_binding": "$tftp_copied_log"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "id": "echo",
+              "title": "%tab.echo%",
+              "content": {
+                "type": "stack",
+                "gap": "md",
+                "children": [
+                  {
+                    "type": "row",
+                    "appearance": "header",
+                    "gap": "sm",
+                    "children": [
+                      {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "badge",
+                            "text": "%status.running%",
+                            "tone": "success",
+                            "visible": "$echo_running"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "%status.stopped%",
+                            "tone": "muted",
+                            "visible": "$echo_stopped"
+                          },
+                          {
+                            "type": "badge",
+                            "text": "$echo_mode_badge",
+                            "tone": "default",
+                            "visible": "$echo_running"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "action": "echo-start",
+                        "label": "%action.start%",
+                        "icon": "play",
+                        "variant": "primary",
+                        "busy": "$echo_busy",
+                        "visible": "$echo_stopped"
+                      },
+                      {
+                        "type": "button",
+                        "action": "echo-stop",
+                        "label": "%action.stop%",
+                        "icon": "circle-stop",
+                        "variant": "secondary",
+                        "busy": "$echo_busy",
+                        "visible": "$echo_running"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$echo_stopped",
+                    "children": [
+                      {
+                        "type": "select",
+                        "bind": "echo_protocol",
+                        "label": "%field.protocol%",
+                        "options": [
+                          {
+                            "label": "TCP",
+                            "value": "tcp"
+                          },
+                          {
+                            "label": "UDP",
+                            "value": "udp"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "input",
+                        "bind": "echo_bind_ip",
+                        "label": "%field.bind_ip%",
+                        "placeholder": "%placeholder.bind_ip%",
+                        "select_options": "$bind_ip_options"
+                      },
+                      {
+                        "type": "input",
+                        "bind": "echo_port",
+                        "label": "%field.port%",
+                        "placeholder": "%placeholder.port_auto%"
+                      },
+                      {
+                        "type": "switch",
+                        "bind": "echo_back",
+                        "label": "%field.echo_back%"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "",
+                    "appearance": "grouped",
+                    "gap": "md",
+                    "visible": "$echo_running",
+                    "children": [
+                      {
+                        "type": "stack",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "label",
+                            "text": "%field.endpoints%"
+                          },
+                          {
+                            "id": "echo-endpoints",
+                            "type": "list",
+                            "items": "$echo_endpoint_items",
+                            "key": "ip",
+                            "title": "endpoint",
+                            "subtitle": "group",
+                            "on_activate": "echo-select-ip",
+                            "appearance": "flat-copy-list",
+                            "row_action": "echo-copy-endpoint",
+                            "selected_binding": "$echo_active_ip",
+                            "copied_binding": "$echo_copied_ip"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "keyvalue",
+                        "label": "%field.nc_example%",
+                        "value": "$echo_cmd",
+                        "copyable": true,
+                        "monospace": true
+                      },
+                      {
+                        "type": "text",
+                        "appearance": "centered-caption",
+                        "text": "$echo_stats",
+                        "tone": "muted"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "title": "%section.recent_packets%",
+                    "appearance": "grouped",
+                    "gap": "sm",
+                    "visible": "$echo_has_logs",
+                    "children": [
+                      {
+                        "type": "row",
+                        "appearance": "between",
+                        "gap": "sm",
+                        "children": [
+                          {
+                            "type": "text",
+                            "appearance": "caption",
+                            "text": "$echo_log_caption",
+                            "tone": "muted"
+                          },
+                          {
+                            "type": "button",
+                            "action": "echo-clear-logs",
+                            "label": "%action.clear_logs%",
+                            "icon": "trash-2",
+                            "variant": "ghost"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "echo-logs",
+                        "type": "list",
+                        "items": "$echo_logs",
+                        "key": "id",
+                        "title": "summary",
+                        "subtitle": "group",
+                        "appearance": "flat-copy-list",
+                        "row_action": "echo-copy-log",
+                        "copied_binding": "$echo_copied_log"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
