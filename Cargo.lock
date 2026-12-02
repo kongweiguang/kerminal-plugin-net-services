@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "kerminal-plugin-net-services"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "if-addrs",

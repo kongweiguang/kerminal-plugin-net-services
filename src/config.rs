@@ -8,8 +8,8 @@ use std::time::Duration;
 
 /// 插件唯一标识，必须与 `kerminal-plugin.json` 完全一致。
 pub const PLUGIN_ID: &str = "kongweiguang.net-services";
-/// 插件版本号，必须与 `kerminal-plugin.json` 与 `Cargo.toml` 同步。
-pub const PLUGIN_VERSION: &str = "0.1.0";
+/// 插件版本号，从 `Cargo.toml` 同步读取并与 `kerminal-plugin.json` 保持一致。
+pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 原生面板视图标识。
 pub const VIEW_ID: &str = "net.services.panel";
 /// 视图持久化状态版本。

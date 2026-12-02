@@ -9,7 +9,7 @@
     "zh-CN": "内置 HTTP 直链与静态预览、FTP 文件服务、TFTP 固件传输、Webhook 请求抓包与内网带宽测速五项高频本地运维服务。",
     "en": "Built-in HTTP direct file & static preview, RFC 959 FTP server, RFC 1350 TFTP firmware server, Webhook request catcher, and LAN bandwidth speedtest."
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "api": ">=1.1.0 <2.0.0",
   "publisher": "kongweiguang",
   "license": "GPL-3.0-or-later",
